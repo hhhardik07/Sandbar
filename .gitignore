@@ -1,0 +1,29 @@
+# Go build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.out
+coverage.html
+
+# envtest / local tool binaries
+/testbin/
+*.log
+
+# Local environment and secrets
+.env
+.env.*
+*.local
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+
+# Learning notes (vibe-wise)
+.vibe-wise/
