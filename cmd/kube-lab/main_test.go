@@ -61,3 +61,12 @@ func TestProvisionCleansUpWhenReadBackFails(t *testing.T) {
 		t.Fatal("namespace was not cleaned up after the failed read-back")
 	}
 }
+
+func TestWaitGoneTimesOut(t *testing.T) {
+	cs := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "stuck"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := waitGone(ctx, cs, "stuck"); err == nil {
+		t.Fatal("expected an error when the namespace never disappears")
+	}
+}
