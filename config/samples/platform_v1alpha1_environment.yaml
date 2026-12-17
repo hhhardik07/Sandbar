@@ -5,4 +5,7 @@ metadata:
     app.kubernetes.io/name: sandbar
     app.kubernetes.io/managed-by: kustomize
   name: environment-sample
-spec: {}
+spec:
+  template: sample-app-v1
+  owner: hardik
+  ttl: 4h
