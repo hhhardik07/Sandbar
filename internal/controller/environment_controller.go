@@ -33,7 +33,7 @@ type EnvironmentReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/finalizers,verbs=update
 
