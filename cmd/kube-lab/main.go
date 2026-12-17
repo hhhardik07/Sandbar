@@ -63,6 +63,12 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("create %s: %w", name, err)
 	}
 	fmt.Printf("created namespace %s (uid %s)\n", created.Name, created.UID)
+	// Best-effort cleanup: a later error or cancellation must not leak the namespace.
+	// The UID precondition keeps this delete safe.
+	defer func() {
+		_ = cs.CoreV1().Namespaces().Delete(context.WithoutCancel(ctx), created.Name,
+			metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID}})
+	}()
 
 	got, err := cs.CoreV1().Namespaces().Get(ctx, created.Name, metav1.GetOptions{})
 	if err != nil {
