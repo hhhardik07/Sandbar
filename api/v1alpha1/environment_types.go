@@ -21,28 +21,67 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
 // EnvironmentSpec defines the desired state of Environment
 type EnvironmentSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// template is the name of an administrator-approved application template.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Template string `json:"template"`
 
-	// foo is an example field of Environment. Edit environment_types.go to remove/update
-	// +optional
-	Foo *string `json:"foo,omitempty"`
+	// owner is the canonical authenticated Kubernetes username that requested the
+	// environment. It cannot be changed after creation.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="owner is immutable"
+	// +required
+	Owner string `json:"owner"`
+
+	// ttl is how long the environment may live before it expires.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m')",message="ttl must be at least 1m"
+	// +kubebuilder:validation:XValidation:rule="duration(self) <= duration('24h')",message="ttl must be at most 24h"
+	// +required
+	TTL metav1.Duration `json:"ttl"`
 }
+
+// EnvironmentPhase is a lifecycle phase of an Environment.
+// +kubebuilder:validation:Enum=Pending;Rejected;Provisioning;Configuring;Verifying;Ready;Drifted;Expiring;Cleaning;Failed
+type EnvironmentPhase string
+
+const (
+	// PhasePending means the request is accepted and not yet acted on.
+	PhasePending EnvironmentPhase = "Pending"
+	// PhaseRejected means the request was refused.
+	PhaseRejected EnvironmentPhase = "Rejected"
+	// PhaseProvisioning means the namespace is being created.
+	PhaseProvisioning EnvironmentPhase = "Provisioning"
+	// PhaseConfiguring means guardrails and the template are being applied.
+	PhaseConfiguring EnvironmentPhase = "Configuring"
+	// PhaseVerifying means readiness and isolation are being checked.
+	PhaseVerifying EnvironmentPhase = "Verifying"
+	// PhaseReady means the environment is usable.
+	PhaseReady EnvironmentPhase = "Ready"
+	// PhaseDrifted means owned configuration changed unexpectedly.
+	PhaseDrifted EnvironmentPhase = "Drifted"
+	// PhaseExpiring means the TTL passed and the grace period is running.
+	PhaseExpiring EnvironmentPhase = "Expiring"
+	// PhaseCleaning means owned resources are being removed.
+	PhaseCleaning EnvironmentPhase = "Cleaning"
+	// PhaseFailed means the last operation failed and will be retried or needs attention.
+	PhaseFailed EnvironmentPhase = "Failed"
+)
 
 // EnvironmentStatus defines the observed state of Environment.
 type EnvironmentStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// phase is the current lifecycle phase.
+	// +optional
+	Phase EnvironmentPhase `json:"phase,omitempty"`
 
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
+	// namespaceName is the namespace provisioned for this environment.
+	// +optional
+	NamespaceName string `json:"namespaceName,omitempty"`
+
+	// expiresAt is when the environment will expire.
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
 	// conditions represent the current state of the Environment resource.
 	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
@@ -62,6 +101,10 @@ type EnvironmentStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Namespace",type=string,JSONPath=`.status.namespaceName`
+// +kubebuilder:printcolumn:name="TTL",type=string,JSONPath=`.spec.ttl`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // Environment is the Schema for the environments API
 type Environment struct {
