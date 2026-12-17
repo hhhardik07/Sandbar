@@ -47,10 +47,14 @@ type EnvironmentReconciler struct {
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
 func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	log := logf.FromContext(ctx)
 
-	// TODO(user): your logic here
+	var env platformv1alpha1.Environment
+	if err := r.Get(ctx, req.NamespacedName, &env); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
 
+	log.Info("reconciled Environment", "name", env.Name)
 	return ctrl.Result{}, nil
 }
 
