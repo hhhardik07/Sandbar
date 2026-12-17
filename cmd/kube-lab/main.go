@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
@@ -81,8 +82,32 @@ func run(ctx context.Context) error {
 	if err := cs.CoreV1().Namespaces().Delete(ctx, got.Name, metav1.DeleteOptions{Preconditions: &pre}); err != nil {
 		return fmt.Errorf("delete %s: %w", got.Name, err)
 	}
+	// Delete is asynchronous: only report success once the namespace is gone.
+	if err := waitGone(ctx, cs, got.Name); err != nil {
+		return err
+	}
 	fmt.Printf("deleted namespace %s\n", got.Name)
 	return nil
+}
+
+// waitGone polls until the namespace no longer exists.
+func waitGone(ctx context.Context, cs kubernetes.Interface, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	for {
+		_, err := cs.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("wait for %s deletion: %w", name, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("namespace %s still present: %w", name, context.Cause(ctx))
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // disposableName returns a DNS-1123 namespace name unique to this run.
