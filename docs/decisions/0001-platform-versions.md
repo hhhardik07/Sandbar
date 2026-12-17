@@ -16,7 +16,7 @@ Pin one compatible set and record it here. Do not mix examples from different re
 | setup-envtest | latest at install time | `go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest`, copied to `~/.local/bin` |
 | Docker (container runtime) | 29.9.2 | system |
 | Git | 2.56.0 | system |
-| Enforcing CNI | not yet chosen (Calico or Cilium) | Phase 0 spike |
+| Enforcing CNI | Calico v3.33.1 (kindnet does not enforce NetworkPolicy) | manifest from the Calico release, applied to Kind |
 
 ## Notes
 
