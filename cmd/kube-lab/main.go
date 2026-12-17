@@ -37,7 +37,11 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("build client: %w", err)
 	}
+	return provision(ctx, cs)
+}
 
+// provision performs the lab operations against cs.
+func provision(ctx context.Context, cs kubernetes.Interface) error {
 	nss, err := cs.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("list namespaces: %w", err)
