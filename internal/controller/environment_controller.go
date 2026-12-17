@@ -18,13 +18,32 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
+)
+
+const (
+	// cleanupFinalizer keeps the Environment object alive until owned resources are gone.
+	cleanupFinalizer = "platform.sandbar.dev/cleanup"
+	// markerManaged and markerEnvironmentUID mark namespaces created by Sandbar.
+	markerManaged        = "platform.sandbar.dev/managed"
+	markerEnvironmentUID = "platform.sandbar.dev/environment-uid"
+	// requeueWhileDeleting is how often cleanup re-checks that a namespace is gone.
+	requeueWhileDeleting = 2 * time.Second
 )
 
 // EnvironmentReconciler reconciles a Environment object
@@ -36,16 +55,9 @@ type EnvironmentReconciler struct {
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;delete
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the Environment object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile keeps one marked namespace per Environment in sync with it.
 func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -54,8 +66,123 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	log.Info("reconciled Environment", "name", env.Name)
+	if !env.DeletionTimestamp.IsZero() {
+		return r.cleanup(ctx, &env)
+	}
+
+	if !controllerutil.ContainsFinalizer(&env, cleanupFinalizer) {
+		controllerutil.AddFinalizer(&env, cleanupFinalizer)
+		if err := r.Update(ctx, &env); err != nil {
+			return ctrl.Result{}, fmt.Errorf("add finalizer: %w", err)
+		}
+		// The update triggers another reconcile; the rest runs then.
+		return ctrl.Result{}, nil
+	}
+
+	want := NamespaceName(&env)
+	if got := env.Status.NamespaceName; got != "" && got != want {
+		return ctrl.Result{}, fmt.Errorf("status namespace %q does not match derived name %q", got, want)
+	}
+
+	ns := &corev1.Namespace{}
+	err := r.Get(ctx, client.ObjectKey{Name: want}, ns)
+	switch {
+	case apierrors.IsNotFound(err):
+		ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: want,
+			Labels: map[string]string{
+				markerManaged:        "true",
+				markerEnvironmentUID: string(env.UID),
+			},
+		}}
+		if err := r.Create(ctx, ns); err != nil {
+			return ctrl.Result{}, fmt.Errorf("create namespace %s: %w", want, err)
+		}
+		log.Info("created namespace", "namespace", want)
+	case err != nil:
+		return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", want, err)
+	case !ownedBy(ns, &env):
+		// Never adopt or relabel an existing namespace.
+		return ctrl.Result{}, fmt.Errorf("namespace %s already exists and is not owned by this Environment", want)
+	}
+
+	if env.Status.NamespaceName != want {
+		env.Status.NamespaceName = want
+		env.Status.Phase = platformv1alpha1.PhaseProvisioning
+		meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+			Type:               "NamespaceReady",
+			Status:             metav1.ConditionTrue,
+			Reason:             "NamespaceExists",
+			Message:            "the environment namespace exists",
+			ObservedGeneration: env.Generation,
+		})
+		if err := r.Status().Update(ctx, &env); err != nil {
+			return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+		}
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// cleanup deletes only the namespace this Environment owns, then releases the finalizer.
+func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alpha1.Environment) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	if !controllerutil.ContainsFinalizer(env, cleanupFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	if name := env.Status.NamespaceName; name != "" {
+		ns := &corev1.Namespace{}
+		err := r.Get(ctx, client.ObjectKey{Name: name}, ns)
+		switch {
+		case err == nil:
+			if !ownedBy(ns, env) {
+				return ctrl.Result{}, fmt.Errorf("refusing to delete namespace %s: not owned by this Environment", name)
+			}
+			if ns.DeletionTimestamp.IsZero() {
+				if err := r.Delete(ctx, ns); err != nil {
+					return ctrl.Result{}, fmt.Errorf("delete namespace %s: %w", name, err)
+				}
+				log.Info("deleting namespace", "namespace", name)
+			}
+			// Wait for the namespace to be actually gone before releasing the finalizer.
+			return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
+		case !apierrors.IsNotFound(err):
+			return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", name, err)
+		}
+	}
+
+	controllerutil.RemoveFinalizer(env, cleanupFinalizer)
+	if err := r.Update(ctx, env); err != nil {
+		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
+	}
+	return ctrl.Result{}, nil
+}
+
+// ownedBy reports whether ns carries this Environment's ownership markers.
+func ownedBy(ns *corev1.Namespace, env *platformv1alpha1.Environment) bool {
+	return ns.Labels[markerManaged] == "true" &&
+		ns.Labels[markerEnvironmentUID] == string(env.UID)
+}
+
+var invalidNameChars = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// NamespaceName derives a deterministic DNS-1123 namespace name from the
+// Environment name and UID. The UID distinguishes a deleted-and-recreated
+// Environment from its earlier incarnation.
+func NamespaceName(env *platformv1alpha1.Environment) string {
+	name := strings.Trim(invalidNameChars.ReplaceAllString(strings.ToLower(env.Name), "-"), "-")
+	uid := strings.ToLower(strings.ReplaceAll(string(env.UID), "-", ""))
+	if len(uid) > 8 {
+		uid = uid[:8]
+	}
+	suffix := "-" + uid
+	const prefix = "kp-"
+	if max := 63 - len(prefix) - len(suffix); len(name) > max {
+		name = strings.TrimRight(name[:max], "-")
+	}
+	return prefix + name + suffix
 }
 
 // SetupWithManager sets up the controller with the Manager.
