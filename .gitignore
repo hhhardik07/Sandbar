@@ -1,6 +1,7 @@
 # Go build output
 /bin/
 /dist/
+/kube-lab
 *.exe
 *.test
 *.out
