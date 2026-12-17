@@ -1,0 +1,24 @@
+# Spike A: bindings - make the policies actually enforce (Deny).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kubepilot-protect-markers-create
+spec:
+  policyName: kubepilot-protect-markers-create
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kubepilot-protect-markers-update
+spec:
+  policyName: kubepilot-protect-markers-update
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kubepilot-delete-guard
+spec:
+  policyName: kubepilot-delete-guard
+  validationActions: [Deny]
