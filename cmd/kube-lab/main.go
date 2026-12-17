@@ -116,5 +116,5 @@ func waitGone(ctx context.Context, cs kubernetes.Interface, name string) error {
 
 // disposableName returns a DNS-1123 namespace name unique to this run.
 func disposableName(prefix string, now time.Time) string {
-	return fmt.Sprintf("%s-%d", prefix, now.Unix())
+	return fmt.Sprintf("%s-%d", prefix, now.UnixNano())
 }
