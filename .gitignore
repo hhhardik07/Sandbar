@@ -28,3 +28,6 @@ coverage.html
 
 # Learning notes (vibe-wise)
 .vibe-wise/
+
+# Generated knowledge graph
+graphify-out/
