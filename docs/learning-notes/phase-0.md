@@ -34,14 +34,28 @@ Result on 2026-12-17:
 
 The CNI enforces NetworkPolicy: the blocked path is blocked while an allowed path still works, so the negative result is not an artifact of a broken network.
 
-## Spike A - API-server deletion guard: PENDING
+## Spike A - API-server deletion guard: PASSED
 
-Next: prove a ValidatingAdmissionPolicy + Binding can deny deletion of an unmarked namespace by the cleanup identity, allow the intended deletion, and stop ordinary identities from forging the protected ownership markers.
+Identities/RBAC: `test/spike-a-delete-guard/00-identities.yaml` (cleanup identity: namespaces get/list/watch/create/delete, no update/patch; an over-permissioned `spike-user` to prove admission - not RBAC - protects markers).
+Policies: `01-marker-protection-vap.yaml`, `02-delete-guard-vap.yaml`, `03-bindings.yaml` (all bindings `validationActions: [Deny]`, `failurePolicy: Fail`).
+
+Result on 2026-12-17 (Kubernetes v1.37.0):
+
+| Test | Expected | Observed |
+|---|---|---|
+| cleanup identity deletes unmarked namespace | denied | DENIED by `kubepilot-delete-guard` |
+| cleanup identity creates marked namespace | allowed | created |
+| ordinary identity (with patch RBAC) adds markers | denied | DENIED by `kubepilot-protect-markers-update` |
+| ordinary identity removes markers | denied | DENIED |
+| cleanup identity deletes its marked namespace | allowed | deleted |
+| cleanup identity `patch`/`update` namespaces | no | no / no |
+
+Key fact: on DELETE, `object` is null and the existing namespace is in `oldObject`; the policy inspects `request.userInfo.username` and `oldObject.metadata.labels`.
 
 ## Exit gate status
 
 - [x] Local cluster starts reliably
 - [x] Selected CNI enforces the intended policy
-- [ ] API server rejects an unowned namespace deletion by the intended controller identity
-- [ ] Ownership-marker spoofing is denied
+- [x] API server rejects an unowned namespace deletion by the intended controller identity
+- [x] Ownership-marker spoofing is denied
 - [x] Selected versions are recorded
