@@ -14,7 +14,20 @@ spec:
     singular: environment
   scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.namespaceName
+      name: Namespace
+      type: string
+    - jsonPath: .spec.ttl
+      name: TTL
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Environment is the Schema for the environments API
@@ -39,10 +52,32 @@ spec:
           spec:
             description: spec defines the desired state of Environment
             properties:
-              foo:
-                description: foo is an example field of Environment. Edit environment_types.go
-                  to remove/update
+              owner:
+                description: |-
+                  owner is the canonical authenticated Kubernetes username that requested the
+                  environment. It cannot be changed after creation.
+                minLength: 1
                 type: string
+                x-kubernetes-validations:
+                - message: owner is immutable
+                  rule: self == oldSelf
+              template:
+                description: template is the name of an administrator-approved application
+                  template.
+                minLength: 1
+                type: string
+              ttl:
+                description: ttl is how long the environment may live before it expires.
+                type: string
+                x-kubernetes-validations:
+                - message: ttl must be at least 1m
+                  rule: duration(self) >= duration('1m')
+                - message: ttl must be at most 24h
+                  rule: duration(self) <= duration('24h')
+            required:
+            - owner
+            - template
+            - ttl
             type: object
           status:
             description: status defines the observed state of Environment
@@ -116,6 +151,27 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              expiresAt:
+                description: expiresAt is when the environment will expire.
+                format: date-time
+                type: string
+              namespaceName:
+                description: namespaceName is the namespace provisioned for this environment.
+                type: string
+              phase:
+                description: phase is the current lifecycle phase.
+                enum:
+                - Pending
+                - Rejected
+                - Provisioning
+                - Configuring
+                - Verifying
+                - Ready
+                - Drifted
+                - Expiring
+                - Cleaning
+                - Failed
+                type: string
             type: object
         required:
         - spec
