@@ -1,0 +1,32 @@
+# Aggregate namespace limits (ResourceQuota) and per-container
+# defaults/constraints (LimitRange).
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: developer-a-quota
+  namespace: developer-a
+spec:
+  hard:
+    pods: "10"
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.cpu: "2"
+    limits.memory: 2Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: developer-a-limits
+  namespace: developer-a
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 200m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      max:
+        cpu: "1"
+        memory: 512Mi
