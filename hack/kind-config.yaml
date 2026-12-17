@@ -1,0 +1,15 @@
+# Reproducible Kind cluster for Sandbar development.
+#
+# Usage:
+#   kind create cluster --name sandbar --config hack/kind-config.yaml
+#
+# The node image is pinned to the Kind v0.33.0 default (Kubernetes v1.37.0)
+# with its digest, so the cluster is reproducible. Bump it deliberately.
+# When we switch to a NetworkPolicy-enforcing CNI, this file will get
+# `disableDefaultCNI: true` and a podSubnet, and the cluster is recreated.
+
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
