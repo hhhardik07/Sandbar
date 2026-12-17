@@ -1,0 +1,26 @@
+# Spike A: API-server delete guard.
+#
+# On a namespace DELETE, `object` is null - the existing namespace is in
+# `oldObject`. The cleanup identity may delete a namespace only if it carries
+# the protected ownership markers; any other deletion target is refused by
+# the API server, independently of the controller's Go code.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kubepilot-delete-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["namespaces"]
+  validations:
+    - expression: >
+        request.userInfo.username != 'system:serviceaccount:kubepilot-system:kubepilot-cleanup' ||
+        (has(oldObject.metadata.labels) &&
+         'kubepilot.dev/managed' in oldObject.metadata.labels &&
+         oldObject.metadata.labels['kubepilot.dev/managed'] == 'true' &&
+         'kubepilot.dev/environment-uid' in oldObject.metadata.labels)
+      message: "the KubePilot cleanup identity may only delete namespaces carrying the protected ownership markers"
