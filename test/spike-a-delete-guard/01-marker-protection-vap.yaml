@@ -1,0 +1,44 @@
+# Spike A: protect the KubePilot ownership markers.
+#
+# Only the cleanup identity may create or change these labels. Everyone else
+# (including identities with full namespace RBAC) is rejected by the API
+# server, so a marker on a namespace really means "the controller put it
+# there at creation time".
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kubepilot-protect-markers-create
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["namespaces"]
+  validations:
+    - expression: >
+        request.userInfo.username == 'system:serviceaccount:kubepilot-system:kubepilot-cleanup' ||
+        !has(object.metadata.labels) ||
+        !(['kubepilot.dev/managed', 'kubepilot.dev/environment-uid'].exists(k, k in object.metadata.labels))
+      message: "only the KubePilot controller identity may set protected ownership markers"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kubepilot-protect-markers-update
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["namespaces"]
+  validations:
+    - expression: >
+        request.userInfo.username == 'system:serviceaccount:kubepilot-system:kubepilot-cleanup' ||
+        ['kubepilot.dev/managed', 'kubepilot.dev/environment-uid'].all(k,
+          (has(object.metadata.labels) && k in object.metadata.labels ? object.metadata.labels[k] : '') ==
+          (has(oldObject.metadata.labels) && k in oldObject.metadata.labels ? oldObject.metadata.labels[k] : ''))
+      message: "protected ownership markers cannot be added, changed or removed by this identity"
