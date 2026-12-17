@@ -1,0 +1,73 @@
+# Spike A: identities and RBAC for the API-server deletion guard.
+#
+# - kubepilot-cleanup: the controller/cleanup identity. Can create and delete
+#   namespaces, but has NO update/patch - it cannot relabel existing namespaces.
+# - spike-user: deliberately over-permissioned (has update/patch) to prove that
+#   admission, not RBAC, protects the ownership markers.
+# - spike-unmarked: a pre-existing namespace that must never be deleted by
+#   the cleanup identity.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubepilot-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubepilot-cleanup
+  namespace: kubepilot-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spike-user
+  namespace: kubepilot-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubepilot-cleanup
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubepilot-cleanup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubepilot-cleanup
+subjects:
+  - kind: ServiceAccount
+    name: kubepilot-cleanup
+    namespace: kubepilot-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: spike-user
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: spike-user
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: spike-user
+subjects:
+  - kind: ServiceAccount
+    name: spike-user
+    namespace: kubepilot-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spike-unmarked
