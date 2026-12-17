@@ -22,11 +22,12 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
 )
@@ -40,6 +41,12 @@ func validEnvironment(name string) *platformv1alpha1.Environment {
 			TTL:      metav1.Duration{Duration: time.Hour},
 		},
 	}
+}
+
+func reconcileEnv(ctx context.Context, name string) error {
+	r := &EnvironmentReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
+	return err
 }
 
 var _ = Describe("Environment Controller", func() {
@@ -76,17 +83,101 @@ var _ = Describe("Environment Controller", func() {
 		})
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
-			controllerReconciler := &EnvironmentReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
+			Expect(reconcileEnv(ctx, resourceName)).To(Succeed())
+		})
+	})
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
+	Context("Namespace lifecycle", func() {
+		ctx := context.Background()
+
+		It("creates exactly one marked namespace and records it in status", func() {
+			env := validEnvironment("lifecycle-create")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, env)
+				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: NamespaceName(env)}})
 			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
+
+			// First pass adds the finalizer, the next ones provision.
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed()) // idempotent
+
+			want := NamespaceName(env)
+			ns := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: want}, ns)).To(Succeed())
+			Expect(ns.Labels).To(HaveKeyWithValue(markerManaged, "true"))
+			Expect(ns.Labels).To(HaveKeyWithValue(markerEnvironmentUID, string(env.UID)))
+
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Status.NamespaceName).To(Equal(want))
+			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseProvisioning))
+
+			list := &corev1.NamespaceList{}
+			Expect(k8sClient.List(ctx, list, client.MatchingLabels{markerEnvironmentUID: string(env.UID)})).To(Succeed())
+			Expect(list.Items).To(HaveLen(1))
+		})
+
+		It("refuses to adopt an existing unmarked namespace", func() {
+			env := validEnvironment("lifecycle-adopt")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			pre := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: NamespaceName(env)}}
+			Expect(k8sClient.Create(ctx, pre)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, env)
+				_ = k8sClient.Delete(ctx, pre)
+			})
+
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(MatchError(ContainSubstring("not owned")))
+
+			got := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: NamespaceName(env)}, got)).To(Succeed())
+			Expect(got.Labels).NotTo(HaveKey(markerManaged))
+		})
+
+		It("requests namespace deletion, holds the finalizer, then releases it once the namespace is gone", func() {
+			env := validEnvironment("lifecycle-delete")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			want := NamespaceName(env)
+			Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+
+			// The reconcile requests namespace deletion...
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			ns := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: want}, ns)).To(Succeed())
+			Expect(ns.DeletionTimestamp).NotTo(BeNil())
+
+			// ...and keeps the Environment finalizer while the namespace still exists.
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Finalizers).To(ContainElement(cleanupFinalizer))
+
+			// Simulate the namespace being gone: envtest runs no namespace
+			// controller, so a real namespace deletion can never complete here.
+			got.Status.NamespaceName = ""
+			Expect(k8sClient.Status().Update(ctx, got)).To(Succeed())
+
+			Eventually(func() bool {
+				_ = reconcileEnv(ctx, env.Name)
+				return errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, &platformv1alpha1.Environment{}))
+			}, 10*time.Second).Should(BeTrue())
+		})
+
+		It("derives a different namespace for a recreated Environment with the same name", func() {
+			first := validEnvironment("lifecycle-recreate")
+			Expect(k8sClient.Create(ctx, first)).To(Succeed())
+			firstNS := NamespaceName(first)
+			Expect(k8sClient.Delete(ctx, first)).To(Succeed())
+
+			second := validEnvironment("lifecycle-recreate")
+			Expect(k8sClient.Create(ctx, second)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, second) })
+			Expect(NamespaceName(second)).NotTo(Equal(firstNS))
 		})
 	})
 
