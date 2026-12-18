@@ -22,6 +22,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -46,7 +47,7 @@ func validEnvironment(name string) *platformv1alpha1.Environment {
 }
 
 func reconcileEnv(ctx context.Context, name string) error {
-	r := &EnvironmentReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+	r := &EnvironmentReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Config: cfg}
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
 	return err
 }
@@ -118,6 +119,10 @@ var _ = Describe("Environment Controller", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "default-deny-ingress"}, &networkingv1.NetworkPolicy{})).To(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "app"}, &corev1.ServiceAccount{})).To(Succeed())
 
+			// The template was applied under the environment's ServiceAccount.
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "sample-app"}, &appsv1.Deployment{})).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "sample-app"}, &corev1.Service{})).To(Succeed())
+
 			got := &platformv1alpha1.Environment{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
 			Expect(got.Status.NamespaceName).To(Equal(want))
@@ -176,6 +181,16 @@ var _ = Describe("Environment Controller", func() {
 				_ = reconcileEnv(ctx, env.Name)
 				return errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, &platformv1alpha1.Environment{}))
 			}, 10*time.Second).Should(BeTrue())
+		})
+
+		It("rejects a template that is not in the approved catalog", func() {
+			env := validEnvironment("lifecycle-bad-template")
+			env.Spec.Template = "nope-v1"
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, env) })
+
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed()) // adds the finalizer first
+			Expect(reconcileEnv(ctx, env.Name)).To(MatchError(ContainSubstring("approved catalog")))
 		})
 
 		It("derives a different namespace for a recreated Environment with the same name", func() {
