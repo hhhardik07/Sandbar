@@ -23,7 +23,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -108,11 +110,19 @@ var _ = Describe("Environment Controller", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: want}, ns)).To(Succeed())
 			Expect(ns.Labels).To(HaveKeyWithValue(markerManaged, "true"))
 			Expect(ns.Labels).To(HaveKeyWithValue(markerEnvironmentUID, string(env.UID)))
+			Expect(ns.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/enforce", "baseline"))
+
+			// Guardrails exist inside the namespace.
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "sandbox-quota"}, &corev1.ResourceQuota{})).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "sandbox-limits"}, &corev1.LimitRange{})).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "default-deny-ingress"}, &networkingv1.NetworkPolicy{})).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: want, Name: "app"}, &corev1.ServiceAccount{})).To(Succeed())
 
 			got := &platformv1alpha1.Environment{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
 			Expect(got.Status.NamespaceName).To(Equal(want))
 			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseProvisioning))
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "GuardrailsReady")).To(BeTrue())
 
 			list := &corev1.NamespaceList{}
 			Expect(k8sClient.List(ctx, list, client.MatchingLabels{markerEnvironmentUID: string(env.UID)})).To(Succeed())
