@@ -24,8 +24,10 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -57,6 +59,10 @@ type EnvironmentReconciler struct {
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=resourcequotas,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=limitranges,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create
 
 // Reconcile keeps one marked namespace per Environment in sync with it.
 func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -103,6 +109,10 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				Labels: map[string]string{
 					markerManaged:        "true",
 					markerEnvironmentUID: string(env.UID),
+					// Pod Security Admission: block clearly unsafe pods, warn on the rest.
+					"pod-security.kubernetes.io/enforce": "baseline",
+					"pod-security.kubernetes.io/audit":   "restricted",
+					"pod-security.kubernetes.io/warn":    "restricted",
 				},
 			}}
 			if err := r.Create(ctx, ns); err != nil {
@@ -115,16 +125,30 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 	}
 
-	if env.Status.NamespaceName != want {
-		env.Status.NamespaceName = want
+	if err := r.ensureGuardrails(ctx, want); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	changed := env.Status.NamespaceName != want
+	env.Status.NamespaceName = want
+	if env.Status.Phase == "" {
 		env.Status.Phase = platformv1alpha1.PhaseProvisioning
-		meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
-			Type:               "NamespaceReady",
-			Status:             metav1.ConditionTrue,
-			Reason:             "NamespaceExists",
-			Message:            "the environment namespace exists",
-			ObservedGeneration: env.Generation,
-		})
+	}
+	changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+		Type:               "NamespaceReady",
+		Status:             metav1.ConditionTrue,
+		Reason:             "NamespaceExists",
+		Message:            "the environment namespace exists",
+		ObservedGeneration: env.Generation,
+	}) || changed
+	changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+		Type:               "GuardrailsReady",
+		Status:             metav1.ConditionTrue,
+		Reason:             "GuardrailsApplied",
+		Message:            "quota, limits, default-deny network policy and the workload service account exist",
+		ObservedGeneration: env.Generation,
+	}) || changed
+	if changed {
 		if err := r.Status().Update(ctx, &env); err != nil {
 			return ctrl.Result{}, fmt.Errorf("update status: %w", err)
 		}
@@ -174,6 +198,56 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 	}
 	return ctrl.Result{}, nil
+}
+
+// ensureGuardrails creates the protective objects inside the environment
+// namespace. Create-if-missing only: the controller has no patch permission,
+// so drift is detected later rather than silently overwritten.
+func (r *EnvironmentReconciler) ensureGuardrails(ctx context.Context, nsName string) error {
+	objects := []client.Object{
+		&corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-quota", Namespace: nsName},
+			Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+				corev1.ResourcePods:           resource.MustParse("20"),
+				corev1.ResourceRequestsCPU:    resource.MustParse("2"),
+				corev1.ResourceRequestsMemory: resource.MustParse("2Gi"),
+				corev1.ResourceLimitsCPU:      resource.MustParse("4"),
+				corev1.ResourceLimitsMemory:   resource.MustParse("4Gi"),
+			}},
+		},
+		&corev1.LimitRange{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-limits", Namespace: nsName},
+			Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
+				Type: corev1.LimitTypeContainer,
+				Default: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("500m"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+				DefaultRequest: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("100m"),
+					corev1.ResourceMemory: resource.MustParse("128Mi"),
+				},
+				Max: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("1"),
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			}}},
+		},
+		&networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "default-deny-ingress", Namespace: nsName},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			},
+		},
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: nsName}},
+	}
+	for _, obj := range objects {
+		if err := r.Create(ctx, obj); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create guardrail %s %s/%s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetNamespace(), obj.GetName(), err)
+		}
+	}
+	return nil
 }
 
 var invalidNameChars = regexp.MustCompile(`[^a-z0-9-]+`)
