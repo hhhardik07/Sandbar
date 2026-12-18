@@ -51,6 +51,8 @@ const (
 	markerEnvironmentUID = "platform.sandbar.dev/environment-uid"
 	// requeueWhileDeleting is how often cleanup re-checks that a namespace is gone.
 	requeueWhileDeleting = 2 * time.Second
+	// requeuePeriodic re-checks guardrails and the namespace even without events.
+	requeuePeriodic = 10 * time.Minute
 )
 
 // EnvironmentReconciler reconciles a Environment object
@@ -167,7 +169,9 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 	}
 
-	return ctrl.Result{}, nil
+	// Periodic re-check: guardrails or the namespace may change without an
+	// Environment event.
+	return ctrl.Result{RequeueAfter: requeuePeriodic}, nil
 }
 
 // cleanup deletes only the namespace this Environment owns, then releases the finalizer.
@@ -178,7 +182,10 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 		return ctrl.Result{}, nil
 	}
 
-	if name := env.Status.NamespaceName; name != "" {
+	// Derive the name instead of trusting status: the namespace is created
+	// before status is written, so status may still be empty on deletion.
+	name := NamespaceName(env)
+	{
 		ns := &corev1.Namespace{}
 		err := r.Get(ctx, client.ObjectKey{Name: name}, ns)
 		if err != nil && !apierrors.IsNotFound(err) {
@@ -280,7 +287,7 @@ func (r *EnvironmentReconciler) ensureGuardrails(ctx context.Context, nsName str
 // environment's own ServiceAccount identity, not the controller's.
 func (r *EnvironmentReconciler) applyTemplate(ctx context.Context, nsName string, env *platformv1alpha1.Environment) error {
 	if r.Config == nil {
-		return nil // no cluster config (unit tests): nothing to impersonate with
+		return fmt.Errorf("template client config is not set")
 	}
 	objects, err := templateObjects(env.Spec.Template, nsName)
 	if err != nil {
