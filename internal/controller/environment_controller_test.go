@@ -152,7 +152,7 @@ var _ = Describe("Environment Controller", func() {
 			Expect(got.Labels).NotTo(HaveKey(markerManaged))
 		})
 
-		It("requests namespace deletion, holds the finalizer, then releases it once the namespace is gone", func() {
+		It("requests namespace deletion and holds the finalizer while the namespace exists", func() {
 			env := validEnvironment("lifecycle-delete")
 			Expect(k8sClient.Create(ctx, env)).To(Succeed())
 			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
@@ -168,19 +168,21 @@ var _ = Describe("Environment Controller", func() {
 			Expect(ns.DeletionTimestamp).NotTo(BeNil())
 
 			// ...and keeps the Environment finalizer while the namespace still exists.
+			// (envtest runs no namespace controller, so the namespace stays Terminating.)
 			got := &platformv1alpha1.Environment{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
 			Expect(got.Finalizers).To(ContainElement(cleanupFinalizer))
+		})
 
-			// Simulate the namespace being gone: envtest runs no namespace
-			// controller, so a real namespace deletion can never complete here.
-			got.Status.NamespaceName = ""
-			Expect(k8sClient.Status().Update(ctx, got)).To(Succeed())
+		It("releases the finalizer when there is no namespace to delete", func() {
+			env := validEnvironment("lifecycle-no-namespace")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed()) // finalizer only, no namespace yet
 
-			Eventually(func() bool {
-				_ = reconcileEnv(ctx, env.Name)
-				return errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, &platformv1alpha1.Environment{}))
-			}, 10*time.Second).Should(BeTrue())
+			Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, &platformv1alpha1.Environment{}))).To(BeTrue())
 		})
 
 		It("rejects a template that is not in the approved catalog", func() {
@@ -191,6 +193,47 @@ var _ = Describe("Environment Controller", func() {
 
 			Expect(reconcileEnv(ctx, env.Name)).To(Succeed()) // adds the finalizer first
 			Expect(reconcileEnv(ctx, env.Name)).To(MatchError(ContainSubstring("approved catalog")))
+		})
+
+		It("refuses to delete a namespace whose ownership markers were changed", func() {
+			env := validEnvironment("lifecycle-tamper")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			ns := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: NamespaceName(env)}, ns)).To(Succeed())
+			ns.Labels[markerEnvironmentUID] = "someone-elses-uid"
+			Expect(k8sClient.Update(ctx, ns)).To(Succeed())
+
+			Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(MatchError(ContainSubstring("not owned")))
+
+			// Neither object was removed.
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: NamespaceName(env)}, &corev1.Namespace{})).To(Succeed())
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Finalizers).To(ContainElement(cleanupFinalizer))
+		})
+
+		It("still cleans up the marked namespace when status was never written", func() {
+			env := validEnvironment("lifecycle-orphan")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			want := NamespaceName(env)
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			got.Status.NamespaceName = ""
+			Expect(k8sClient.Status().Update(ctx, got)).To(Succeed())
+
+			Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			ns := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: want}, ns)).To(Succeed())
+			Expect(ns.DeletionTimestamp).NotTo(BeNil()) // deletion requested despite empty status
 		})
 
 		It("derives a different namespace for a recreated Environment with the same name", func() {
