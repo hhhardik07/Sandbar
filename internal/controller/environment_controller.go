@@ -23,13 +23,17 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -53,6 +57,9 @@ const (
 type EnvironmentReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Config builds the per-environment client; nil means the per-env
+	// ServiceAccount path is skipped (used by older unit tests).
+	Config *rest.Config
 }
 
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch
@@ -63,6 +70,9 @@ type EnvironmentReconciler struct {
 // +kubebuilder:rbac:groups="",resources=limitranges,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=impersonate
+// +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
 
 // Reconcile keeps one marked namespace per Environment in sync with it.
 func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -126,6 +136,9 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	if err := r.ensureGuardrails(ctx, want); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.applyTemplate(ctx, want, &env); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -241,6 +254,19 @@ func (r *EnvironmentReconciler) ensureGuardrails(ctx context.Context, nsName str
 			},
 		},
 		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: nsName}},
+		// What the template is allowed to do, and nothing more.
+		&rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "template-applier", Namespace: nsName},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"get", "list", "watch", "create", "patch"}},
+				{APIGroups: []string{""}, Resources: []string{"services"}, Verbs: []string{"get", "list", "watch", "create", "patch"}},
+			},
+		},
+		&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "template-applier", Namespace: nsName},
+			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "app", Namespace: nsName}},
+			RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: "template-applier"},
+		},
 	}
 	for _, obj := range objects {
 		if err := r.Create(ctx, obj); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -248,6 +274,69 @@ func (r *EnvironmentReconciler) ensureGuardrails(ctx context.Context, nsName str
 		}
 	}
 	return nil
+}
+
+// applyTemplate applies the approved template inside the namespace using the
+// environment's own ServiceAccount identity, not the controller's.
+func (r *EnvironmentReconciler) applyTemplate(ctx context.Context, nsName string, env *platformv1alpha1.Environment) error {
+	if r.Config == nil {
+		return nil // no cluster config (unit tests): nothing to impersonate with
+	}
+	objects, err := templateObjects(env.Spec.Template, nsName)
+	if err != nil {
+		return err
+	}
+	cfg := rest.CopyConfig(r.Config)
+	cfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:" + nsName + ":app",
+	}
+	c, err := client.New(cfg, client.Options{Scheme: r.Scheme})
+	if err != nil {
+		return fmt.Errorf("build template client: %w", err)
+	}
+	for _, obj := range objects {
+		if err := c.Patch(ctx, obj, client.Apply, client.FieldOwner("sandbar-template"), client.ForceOwnership); err != nil {
+			return fmt.Errorf("apply %s %s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// templateObjects is the embedded catalog of administrator-approved templates.
+// A ConfigMap-backed catalog replaces it once the format is settled.
+func templateObjects(name, nsName string) ([]client.Object, error) {
+	switch name {
+	case "sample-app-v1":
+		labels := map[string]string{"app": "sample-app"}
+		replicas := int32(1)
+		return []client.Object{
+			&appsv1.Deployment{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+				ObjectMeta: metav1.ObjectMeta{Name: "sample-app", Namespace: nsName, Labels: labels},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &replicas,
+					Selector: &metav1.LabelSelector{MatchLabels: labels},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: labels},
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{
+							Name:  "web",
+							Image: "nginx:alpine",
+							Ports: []corev1.ContainerPort{{ContainerPort: 80}},
+						}}},
+					},
+				},
+			},
+			&corev1.Service{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+				ObjectMeta: metav1.ObjectMeta{Name: "sample-app", Namespace: nsName},
+				Spec: corev1.ServiceSpec{
+					Selector: labels,
+					Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}},
+				},
+			},
+		}, nil
+	}
+	return nil, fmt.Errorf("template %q is not in the approved catalog", name)
 }
 
 var invalidNameChars = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -271,6 +360,7 @@ func NamespaceName(env *platformv1alpha1.Environment) string {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *EnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.Config = mgr.GetConfig()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&platformv1alpha1.Environment{}).
 		Named("environment").
