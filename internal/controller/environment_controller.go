@@ -34,6 +34,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
+	"github.com/hhhardik07/Sandbar/internal/planner"
 )
 
 const (
@@ -86,24 +87,32 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	ns := &corev1.Namespace{}
 	err := r.Get(ctx, client.ObjectKey{Name: want}, ns)
-	switch {
-	case apierrors.IsNotFound(err):
-		ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-			Name: want,
-			Labels: map[string]string{
-				markerManaged:        "true",
-				markerEnvironmentUID: string(env.UID),
-			},
-		}}
-		if err := r.Create(ctx, ns); err != nil {
-			return ctrl.Result{}, fmt.Errorf("create namespace %s: %w", want, err)
-		}
-		log.Info("created namespace", "namespace", want)
-	case err != nil:
+	if err != nil && !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", want, err)
-	case !ownedBy(ns, &env):
-		// Never adopt or relabel an existing namespace.
-		return ctrl.Result{}, fmt.Errorf("namespace %s already exists and is not owned by this Environment", want)
+	}
+	observed := planner.Observed{
+		NamespaceExists: err == nil,
+		Managed:         ns.Labels[markerManaged] == "true",
+		EnvironmentUID:  ns.Labels[markerEnvironmentUID],
+	}
+	for _, a := range planner.Plan(planner.Desired{Namespace: want, UID: string(env.UID)}, observed) {
+		switch a.Type {
+		case planner.CreateNamespace:
+			ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: want,
+				Labels: map[string]string{
+					markerManaged:        "true",
+					markerEnvironmentUID: string(env.UID),
+				},
+			}}
+			if err := r.Create(ctx, ns); err != nil {
+				return ctrl.Result{}, fmt.Errorf("create namespace %s: %w", want, err)
+			}
+			log.Info("created namespace", "namespace", want, "reason", a.Reason)
+		case planner.Blocked:
+			// Never adopt or relabel an existing namespace.
+			return ctrl.Result{}, fmt.Errorf("namespace %s: %s", a.Target, a.Reason)
+		}
 	}
 
 	if env.Status.NamespaceName != want {
@@ -135,21 +144,28 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 	if name := env.Status.NamespaceName; name != "" {
 		ns := &corev1.Namespace{}
 		err := r.Get(ctx, client.ObjectKey{Name: name}, ns)
-		switch {
-		case err == nil:
-			if !ownedBy(ns, env) {
-				return ctrl.Result{}, fmt.Errorf("refusing to delete namespace %s: not owned by this Environment", name)
-			}
-			if ns.DeletionTimestamp.IsZero() {
-				if err := r.Delete(ctx, ns); err != nil {
-					return ctrl.Result{}, fmt.Errorf("delete namespace %s: %w", name, err)
-				}
-				log.Info("deleting namespace", "namespace", name)
-			}
-			// Wait for the namespace to be actually gone before releasing the finalizer.
-			return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
-		case !apierrors.IsNotFound(err):
+		if err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", name, err)
+		}
+		observed := planner.Observed{
+			NamespaceExists: err == nil,
+			Managed:         ns.Labels[markerManaged] == "true",
+			EnvironmentUID:  ns.Labels[markerEnvironmentUID],
+		}
+		for _, a := range planner.Plan(planner.Desired{Namespace: name, UID: string(env.UID), Deleting: true}, observed) {
+			switch a.Type {
+			case planner.DeleteNamespace:
+				if ns.DeletionTimestamp.IsZero() {
+					if err := r.Delete(ctx, ns); err != nil {
+						return ctrl.Result{}, fmt.Errorf("delete namespace %s: %w", name, err)
+					}
+					log.Info("deleting namespace", "namespace", name, "reason", a.Reason)
+				}
+				// Wait until the namespace is actually gone before releasing the finalizer.
+				return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
+			case planner.Blocked:
+				return ctrl.Result{}, fmt.Errorf("refusing to delete namespace %s: %s", a.Target, a.Reason)
+			}
 		}
 	}
 
@@ -158,12 +174,6 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 	}
 	return ctrl.Result{}, nil
-}
-
-// ownedBy reports whether ns carries this Environment's ownership markers.
-func ownedBy(ns *corev1.Namespace, env *platformv1alpha1.Environment) bool {
-	return ns.Labels[markerManaged] == "true" &&
-		ns.Labels[markerEnvironmentUID] == string(env.UID)
 }
 
 var invalidNameChars = regexp.MustCompile(`[^a-z0-9-]+`)
