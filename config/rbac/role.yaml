@@ -18,12 +18,19 @@ rules:
   - ""
   resources:
   - namespaces
+  - pods
   verbs:
   - create
   - delete
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
 - apiGroups:
   - ""
   resources:
