@@ -17,7 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +27,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -83,7 +87,33 @@ var _ = BeforeSuite(func() {
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
+
+	By("installing the admission policies")
+	applyManifests(filepath.Join("..", "..", "config", "admission", "environment-owner-policy.yaml"))
 })
+
+// applyManifests creates every object in the given YAML files.
+func applyManifests(paths ...string) {
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		Expect(err).NotTo(HaveOccurred())
+		dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
+		for {
+			var u unstructured.Unstructured
+			if err := dec.Decode(&u); err != nil {
+				if err == io.EOF {
+					break
+				}
+				Expect(err).NotTo(HaveOccurred())
+			}
+			if len(u.Object) == 0 {
+				continue
+			}
+			u.SetNamespace("")
+			Expect(k8sClient.Create(ctx, &u)).To(Succeed())
+		}
+	}
+}
 
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")
