@@ -1,0 +1,25 @@
+# The Environment owner must be the authenticated caller on CREATE.
+# Immutability of owner on UPDATE is enforced by the CRD CEL rule.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sandbar-environment-owner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["platform.sandbar.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE"]
+        resources: ["environments"]
+  validations:
+    - expression: "object.spec.owner == request.userInfo.username"
+      message: "spec.owner must match the authenticated caller"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sandbar-environment-owner
+spec:
+  policyName: sandbar-environment-owner
+  validationActions: [Deny]
