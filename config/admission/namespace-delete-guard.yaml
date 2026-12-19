@@ -1,0 +1,32 @@
+# The Sandbar controller may delete a namespace only if it carries the
+# protected ownership markers. On DELETE, `object` is null - the existing
+# namespace is in `oldObject`. This holds even if the controller's Go code is
+# buggy, because the API server checks it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sandbar-namespace-delete-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["namespaces"]
+  validations:
+    - expression: >
+        request.userInfo.username != 'system:serviceaccount:sandbar-system:sandbar-controller-manager' ||
+        (has(oldObject.metadata.labels) &&
+         'platform.sandbar.dev/managed' in oldObject.metadata.labels &&
+         oldObject.metadata.labels['platform.sandbar.dev/managed'] == 'true' &&
+         'platform.sandbar.dev/environment-uid' in oldObject.metadata.labels)
+      message: "the Sandbar controller may only delete namespaces carrying the protected ownership markers"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sandbar-namespace-delete-guard
+spec:
+  policyName: sandbar-namespace-delete-guard
+  validationActions: [Deny]
