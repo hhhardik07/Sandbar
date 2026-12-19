@@ -126,7 +126,7 @@ var _ = Describe("Environment Controller", func() {
 			got := &platformv1alpha1.Environment{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
 			Expect(got.Status.NamespaceName).To(Equal(want))
-			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseProvisioning))
+			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseConfiguring))
 			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "GuardrailsReady")).To(BeTrue())
 
 			list := &corev1.NamespaceList{}
@@ -234,6 +234,32 @@ var _ = Describe("Environment Controller", func() {
 			ns := &corev1.Namespace{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: want}, ns)).To(Succeed())
 			Expect(ns.DeletionTimestamp).NotTo(BeNil()) // deletion requested despite empty status
+		})
+
+		It("advances to Verifying only when the workload is available", func() {
+			env := validEnvironment("lifecycle-ready")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, env)
+				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: NamespaceName(env)}})
+			})
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseConfiguring))
+
+			dep := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: NamespaceName(env), Name: "sample-app"}, dep)).To(Succeed())
+			dep.Status.Replicas = 1
+			dep.Status.ReadyReplicas = 1
+			dep.Status.AvailableReplicas = 1
+			Expect(k8sClient.Status().Update(ctx, dep)).To(Succeed())
+
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseVerifying))
 		})
 
 		It("derives a different namespace for a recreated Environment with the same name", func() {
