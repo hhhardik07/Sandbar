@@ -41,6 +41,7 @@ import (
 
 	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
 	"github.com/hhhardik07/Sandbar/internal/planner"
+	"github.com/hhhardik07/Sandbar/internal/state"
 )
 
 const (
@@ -51,6 +52,8 @@ const (
 	markerEnvironmentUID = "platform.sandbar.dev/environment-uid"
 	// requeueWhileDeleting is how often cleanup re-checks that a namespace is gone.
 	requeueWhileDeleting = 2 * time.Second
+	// requeueWhileWaiting is how often we re-check while waiting for the workload.
+	requeueWhileWaiting = 5 * time.Second
 	// requeuePeriodic re-checks guardrails and the namespace even without events.
 	requeuePeriodic = 10 * time.Minute
 )
@@ -72,6 +75,7 @@ type EnvironmentReconciler struct {
 // +kubebuilder:rbac:groups="",resources=limitranges,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=impersonate
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
@@ -88,6 +92,7 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if !env.DeletionTimestamp.IsZero() {
 		return r.cleanup(ctx, &env)
 	}
+	phaseBefore := env.Status.Phase
 
 	if !controllerutil.ContainsFinalizer(&env, cleanupFinalizer) {
 		controllerutil.AddFinalizer(&env, cleanupFinalizer)
@@ -97,6 +102,7 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// The update triggers another reconcile; the rest runs then.
 		return ctrl.Result{}, nil
 	}
+	advanceTo(&env, platformv1alpha1.PhasePending)
 
 	want := NamespaceName(&env)
 	if got := env.Status.NamespaceName; got != "" && got != want {
@@ -140,15 +146,21 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.ensureGuardrails(ctx, want); err != nil {
 		return ctrl.Result{}, err
 	}
+	advanceTo(&env, platformv1alpha1.PhaseProvisioning)
 	if err := r.applyTemplate(ctx, want, &env); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	changed := env.Status.NamespaceName != want
-	env.Status.NamespaceName = want
-	if env.Status.Phase == "" {
-		env.Status.Phase = platformv1alpha1.PhaseProvisioning
+	advanceTo(&env, platformv1alpha1.PhaseConfiguring)
+	ready, err := r.workloadReady(ctx, &env)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
+	if ready {
+		advanceTo(&env, platformv1alpha1.PhaseVerifying)
+	}
+
+	changed := env.Status.NamespaceName != want || env.Status.Phase != phaseBefore
+	env.Status.NamespaceName = want
 	changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
 		Type:               "NamespaceReady",
 		Status:             metav1.ConditionTrue,
@@ -170,8 +182,12 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Periodic re-check: guardrails or the namespace may change without an
-	// Environment event.
-	return ctrl.Result{RequeueAfter: requeuePeriodic}, nil
+	// Environment event. While waiting for the workload, poll sooner.
+	requeue := requeuePeriodic
+	if env.Status.Phase == platformv1alpha1.PhaseConfiguring {
+		requeue = requeueWhileWaiting
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // cleanup deletes only the namespace this Environment owns, then releases the finalizer.
@@ -344,6 +360,37 @@ func templateObjects(name, nsName string) ([]client.Object, error) {
 		}, nil
 	}
 	return nil, fmt.Errorf("template %q is not in the approved catalog", name)
+}
+
+// advanceTo moves the phase forward when the state machine permits it from the
+// current phase; otherwise it does nothing (never moves backwards).
+func advanceTo(env *platformv1alpha1.Environment, to platformv1alpha1.EnvironmentPhase) {
+	if env.Status.Phase == to || !state.CanTransition(env.Status.Phase, to) {
+		return
+	}
+	env.Status.Phase = to
+}
+
+// workloadReady reports whether the template's Deployment has an available replica.
+func (r *EnvironmentReconciler) workloadReady(ctx context.Context, env *platformv1alpha1.Environment) (bool, error) {
+	objects, err := templateObjects(env.Spec.Template, NamespaceName(env))
+	if err != nil {
+		return false, err
+	}
+	for _, obj := range objects {
+		d, ok := obj.(*appsv1.Deployment)
+		if !ok {
+			continue
+		}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(d), d); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("get workload %s: %w", d.Name, err)
+		}
+		return d.Status.AvailableReplicas > 0, nil
+	}
+	return true, nil // nothing to wait for
 }
 
 var invalidNameChars = regexp.MustCompile(`[^a-z0-9-]+`)
