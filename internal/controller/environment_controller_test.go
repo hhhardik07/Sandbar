@@ -40,7 +40,7 @@ func validEnvironment(name string) *platformv1alpha1.Environment {
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: platformv1alpha1.EnvironmentSpec{
 			Template: "sample-app-v1",
-			Owner:    "hardik",
+			Owner:    "admin", // the identity envtest's client authenticates as
 			TTL:      metav1.Duration{Duration: time.Hour},
 		},
 	}
@@ -284,6 +284,14 @@ var _ = Describe("Environment Controller", func() {
 			env := validEnvironment("ttl-too-short")
 			env.Spec.TTL = metav1.Duration{Duration: 30 * time.Second}
 			Expect(k8sClient.Create(ctx, env)).NotTo(Succeed())
+		})
+
+		It("denies an Environment whose owner is not the caller", func() {
+			env := validEnvironment("owner-mismatch")
+			env.Spec.Owner = "someone-else"
+			err := k8sClient.Create(ctx, env)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.owner must match the authenticated caller"))
 		})
 
 		It("rejects changing the owner", func() {
