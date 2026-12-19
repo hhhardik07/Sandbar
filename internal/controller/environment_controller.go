@@ -79,6 +79,8 @@ type EnvironmentReconciler struct {
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=impersonate
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 
 // Reconcile keeps one marked namespace per Environment in sync with it.
 func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -159,6 +161,18 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		advanceTo(&env, platformv1alpha1.PhaseVerifying)
 	}
 
+	isoDone, isoOK, isoMsg := false, false, ""
+	if env.Status.Phase == platformv1alpha1.PhaseVerifying {
+		var err error
+		isoDone, isoOK, isoMsg, err = r.verifyIsolation(ctx, want)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if isoDone && isoOK {
+			advanceTo(&env, platformv1alpha1.PhaseReady)
+		}
+	}
+
 	changed := env.Status.NamespaceName != want || env.Status.Phase != phaseBefore
 	env.Status.NamespaceName = want
 	changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
@@ -175,6 +189,19 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Message:            "quota, limits, default-deny network policy and the workload service account exist",
 		ObservedGeneration: env.Generation,
 	}) || changed
+	if isoDone {
+		st, reason := metav1.ConditionFalse, "ControlsFailed"
+		if isoOK {
+			st, reason = metav1.ConditionTrue, "ControlsPassed"
+		}
+		changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+			Type:               "Isolated",
+			Status:             st,
+			Reason:             reason,
+			Message:            isoMsg,
+			ObservedGeneration: env.Generation,
+		}) || changed
+	}
 	if changed {
 		if err := r.Status().Update(ctx, &env); err != nil {
 			return ctrl.Result{}, fmt.Errorf("update status: %w", err)
@@ -184,7 +211,7 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Periodic re-check: guardrails or the namespace may change without an
 	// Environment event. While waiting for the workload, poll sooner.
 	requeue := requeuePeriodic
-	if env.Status.Phase == platformv1alpha1.PhaseConfiguring {
+	if env.Status.Phase == platformv1alpha1.PhaseConfiguring || env.Status.Phase == platformv1alpha1.PhaseVerifying {
 		requeue = requeueWhileWaiting
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
