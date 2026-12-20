@@ -69,6 +69,7 @@ rules:
   resources:
   - environments
   verbs:
+  - delete
   - get
   - list
   - watch
