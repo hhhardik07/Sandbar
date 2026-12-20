@@ -58,6 +58,10 @@ const (
 	requeuePeriodic = 10 * time.Minute
 	// gracePeriod is how long an expired Environment may still run before deletion.
 	gracePeriod = 2 * time.Minute
+	// cleanupBlockedAfter is when a terminating namespace is reported as stuck.
+	cleanupBlockedAfter = 5 * time.Minute
+	// requeueBlocked is the slow poll for a stuck namespace.
+	requeueBlocked = time.Minute
 )
 
 // EnvironmentReconciler reconciles a Environment object
@@ -195,7 +199,7 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	isoDone, isoOK, isoMsg := false, false, ""
 	if env.Status.Phase == platformv1alpha1.PhaseVerifying {
 		var err error
-		isoDone, isoOK, isoMsg, err = r.verifyIsolation(ctx, want)
+		isoDone, isoOK, isoMsg, err = r.verifyIsolation(ctx, &env)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -209,6 +213,13 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if env.Status.ExpiresAt != nil {
 		switch now := r.now(); {
 		case !now.Before(env.Status.ExpiresAt.Add(gracePeriod)):
+			// The delete guard policy requires the Expiring phase to be recorded first.
+			if env.Status.Phase != platformv1alpha1.PhaseExpiring {
+				advanceTo(&env, platformv1alpha1.PhaseExpiring)
+				if err := r.Status().Update(ctx, &env); err != nil {
+					return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+				}
+			}
 			if err := r.Delete(ctx, &env); err != nil {
 				return ctrl.Result{}, fmt.Errorf("delete expired environment: %w", err)
 			}
@@ -309,31 +320,51 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 	// Derive the name instead of trusting status: the namespace is created
 	// before status is written, so status may still be empty on deletion.
 	name := NamespaceName(env)
-	{
-		ns := &corev1.Namespace{}
-		err := r.Get(ctx, client.ObjectKey{Name: name}, ns)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", name, err)
-		}
-		observed := planner.Observed{
-			NamespaceExists: err == nil,
-			Managed:         ns.Labels[markerManaged] == "true",
-			EnvironmentUID:  ns.Labels[markerEnvironmentUID],
-		}
-		for _, a := range planner.Plan(planner.Desired{Namespace: name, UID: string(env.UID), Deleting: true}, observed) {
-			switch a.Type {
-			case planner.DeleteNamespace:
-				if ns.DeletionTimestamp.IsZero() {
-					if err := r.Delete(ctx, ns); err != nil {
-						return ctrl.Result{}, fmt.Errorf("delete namespace %s: %w", name, err)
-					}
-					log.Info("deleting namespace", "namespace", name, "reason", a.Reason)
+	ns := &corev1.Namespace{}
+	err := r.Get(ctx, client.ObjectKey{Name: name}, ns)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", name, err)
+	}
+	observed := planner.Observed{
+		NamespaceExists: err == nil,
+		Managed:         ns.Labels[markerManaged] == "true",
+		EnvironmentUID:  ns.Labels[markerEnvironmentUID],
+	}
+	for _, a := range planner.Plan(planner.Desired{Namespace: name, UID: string(env.UID), Deleting: true}, observed) {
+		switch a.Type {
+		case planner.DeleteNamespace:
+			// Deletion is starting: make the phase honest.
+			if env.Status.Phase != platformv1alpha1.PhaseCleaning {
+				advanceTo(env, platformv1alpha1.PhaseCleaning)
+				if err := r.Status().Update(ctx, env); err != nil {
+					return ctrl.Result{}, fmt.Errorf("update status: %w", err)
 				}
-				// Wait until the namespace is actually gone before releasing the finalizer.
-				return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
-			case planner.Blocked:
-				return ctrl.Result{}, fmt.Errorf("refusing to delete namespace %s: %s", a.Target, a.Reason)
 			}
+			if ns.DeletionTimestamp.IsZero() {
+				if err := r.Delete(ctx, ns); err != nil {
+					return ctrl.Result{}, fmt.Errorf("delete namespace %s: %w", name, err)
+				}
+				log.Info("deleting namespace", "namespace", name, "reason", a.Reason)
+				return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
+			}
+			// Stuck terminating: surface it instead of looping silently.
+			if stuck := r.now().Sub(ns.DeletionTimestamp.Time); stuck > cleanupBlockedAfter {
+				meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+					Type:               "CleanupBlocked",
+					Status:             metav1.ConditionTrue,
+					Reason:             "NamespaceStuckTerminating",
+					Message:            fmt.Sprintf("namespace %s has been terminating for %s", name, stuck.Round(time.Second)),
+					ObservedGeneration: env.Generation,
+				})
+				if err := r.Status().Update(ctx, env); err != nil {
+					return ctrl.Result{}, fmt.Errorf("update status: %w", err)
+				}
+				return ctrl.Result{RequeueAfter: requeueBlocked}, nil
+			}
+			// Wait until the namespace is actually gone before releasing the finalizer.
+			return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
+		case planner.Blocked:
+			return ctrl.Result{}, fmt.Errorf("refusing to delete namespace %s: %s", a.Target, a.Reason)
 		}
 	}
 
