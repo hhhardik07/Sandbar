@@ -87,6 +87,7 @@ func (r *EnvironmentReconciler) now() time.Time {
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=impersonate
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
@@ -160,10 +161,29 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	advanceTo(&env, platformv1alpha1.PhaseProvisioning)
-	if err := r.applyTemplate(ctx, want, &env); err != nil {
-		return ctrl.Result{}, err
+
+	// Drift is detect-only: check before applying, and do not re-apply over it.
+	driftChecked, drifted, driftDetail := false, false, ""
+	if env.Status.Phase == platformv1alpha1.PhaseReady || env.Status.Phase == platformv1alpha1.PhaseDrifted {
+		var err error
+		drifted, driftDetail, err = r.detectDrift(ctx, want, &env)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		driftChecked = true
+		if drifted {
+			advanceTo(&env, platformv1alpha1.PhaseDrifted)
+		} else {
+			driftDetail = ""
+			advanceTo(&env, platformv1alpha1.PhaseReady)
+		}
 	}
-	advanceTo(&env, platformv1alpha1.PhaseConfiguring)
+	if env.Status.Phase != platformv1alpha1.PhaseDrifted {
+		if err := r.applyTemplate(ctx, want, &env); err != nil {
+			return ctrl.Result{}, err
+		}
+		advanceTo(&env, platformv1alpha1.PhaseConfiguring)
+	}
 	ready, err := r.workloadReady(ctx, &env)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -229,6 +249,19 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			Status:             st,
 			Reason:             reason,
 			Message:            isoMsg,
+			ObservedGeneration: env.Generation,
+		}) || changed
+	}
+	if driftChecked {
+		st, reason := metav1.ConditionFalse, "InSync"
+		if drifted {
+			st, reason = metav1.ConditionTrue, "FieldConflict"
+		}
+		changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+			Type:               "Drifted",
+			Status:             st,
+			Reason:             reason,
+			Message:            driftDetail,
 			ObservedGeneration: env.Generation,
 		}) || changed
 	}
@@ -393,7 +426,7 @@ func (r *EnvironmentReconciler) applyTemplate(ctx context.Context, nsName string
 		return fmt.Errorf("build template client: %w", err)
 	}
 	for _, obj := range objects {
-		if err := c.Patch(ctx, obj, client.Apply, client.FieldOwner("sandbar-template"), client.ForceOwnership); err != nil {
+		if err := c.Patch(ctx, obj, client.Apply, client.FieldOwner(templateFieldOwner), client.ForceOwnership); err != nil {
 			return fmt.Errorf("apply %s %s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
 		}
 	}
@@ -429,7 +462,7 @@ func templateObjects(name, nsName string) ([]client.Object, error) {
 				ObjectMeta: metav1.ObjectMeta{Name: "sample-app", Namespace: nsName},
 				Spec: corev1.ServiceSpec{
 					Selector: labels,
-					Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}},
+					Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80), Protocol: corev1.ProtocolTCP}},
 				},
 			},
 		}, nil
