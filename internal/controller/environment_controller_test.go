@@ -46,8 +46,12 @@ func validEnvironment(name string) *platformv1alpha1.Environment {
 	}
 }
 
-func reconcileEnv(ctx context.Context, name string) error {
+func reconcileEnv(ctx context.Context, name string, now ...time.Time) error {
 	r := &EnvironmentReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Config: cfg}
+	if len(now) > 0 {
+		n := now[0]
+		r.Now = func() time.Time { return n }
+	}
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
 	return err
 }
@@ -260,6 +264,29 @@ var _ = Describe("Environment Controller", func() {
 			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
 			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseVerifying))
+		})
+
+		It("enters Expiring at the TTL and requests deletion after the grace period", func() {
+			env := validEnvironment("lifecycle-ttl")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Status.ExpiresAt).NotTo(BeNil())
+			exp := got.Status.ExpiresAt.Time
+
+			// Past the TTL, within the grace period: Expiring, still alive.
+			Expect(reconcileEnv(ctx, env.Name, exp.Add(time.Minute))).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseExpiring))
+			Expect(got.DeletionTimestamp).To(BeNil())
+
+			// Past TTL + grace: deletion is requested (the guarded cleanup takes over).
+			Expect(reconcileEnv(ctx, env.Name, exp.Add(gracePeriod+time.Minute))).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.DeletionTimestamp).NotTo(BeNil())
 		})
 
 		It("derives a different namespace for a recreated Environment with the same name", func() {
