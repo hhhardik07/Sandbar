@@ -289,6 +289,34 @@ var _ = Describe("Environment Controller", func() {
 			Expect(got.DeletionTimestamp).NotTo(BeNil())
 		})
 
+		It("marks Drifted when a field it owns is changed", func() {
+			env := validEnvironment("lifecycle-drift")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, env)
+				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: NamespaceName(env)}})
+			})
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			// Pretend the environment reached Ready (the probe needs a real CNI).
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			got.Status.Phase = platformv1alpha1.PhaseReady
+			Expect(k8sClient.Status().Update(ctx, got)).To(Succeed())
+
+			// Someone edits a field the template applier owns.
+			dep := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: NamespaceName(env), Name: "sample-app"}, dep)).To(Succeed())
+			dep.Spec.Template.Spec.Containers[0].Image = "nginx:1.27-alpine"
+			Expect(k8sClient.Update(ctx, dep)).To(Succeed())
+
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseDrifted))
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "Drifted")).To(BeTrue())
+		})
+
 		It("derives a different namespace for a recreated Environment with the same name", func() {
 			first := validEnvironment("lifecycle-recreate")
 			Expect(k8sClient.Create(ctx, first)).To(Succeed())
