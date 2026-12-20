@@ -22,6 +22,7 @@ func TestCanTransition(t *testing.T) {
 		{platformv1alpha1.PhaseFailed, platformv1alpha1.PhaseProvisioning, true},
 		{platformv1alpha1.PhaseConfiguring, platformv1alpha1.PhaseExpiring, true},
 		{platformv1alpha1.PhaseVerifying, platformv1alpha1.PhaseExpiring, true},
+		{platformv1alpha1.PhaseReady, platformv1alpha1.PhaseCleaning, true},
 
 		{platformv1alpha1.PhaseReady, platformv1alpha1.PhasePending, false},
 		{platformv1alpha1.PhaseRejected, platformv1alpha1.PhaseReady, false}, // terminal
