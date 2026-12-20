@@ -56,6 +56,8 @@ const (
 	requeueWhileWaiting = 5 * time.Second
 	// requeuePeriodic re-checks guardrails and the namespace even without events.
 	requeuePeriodic = 10 * time.Minute
+	// gracePeriod is how long an expired Environment may still run before deletion.
+	gracePeriod = 2 * time.Minute
 )
 
 // EnvironmentReconciler reconciles a Environment object
@@ -65,9 +67,18 @@ type EnvironmentReconciler struct {
 	// Config builds the per-environment client; nil means the per-env
 	// ServiceAccount path is skipped (used by older unit tests).
 	Config *rest.Config
+	// Now is the clock; nil means time.Now (tests override it).
+	Now func() time.Time
 }
 
-// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch
+func (r *EnvironmentReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;delete
@@ -173,8 +184,27 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 	}
 
+	// TTL: enter Expiring when the deadline passes, request deletion after the
+	// grace period. The guarded cleanup path handles the rest.
+	if env.Status.ExpiresAt != nil {
+		switch now := r.now(); {
+		case !now.Before(env.Status.ExpiresAt.Add(gracePeriod)):
+			if err := r.Delete(ctx, &env); err != nil {
+				return ctrl.Result{}, fmt.Errorf("delete expired environment: %w", err)
+			}
+			return ctrl.Result{}, nil
+		case now.After(env.Status.ExpiresAt.Time):
+			advanceTo(&env, platformv1alpha1.PhaseExpiring)
+		}
+	}
+
 	changed := env.Status.NamespaceName != want || env.Status.Phase != phaseBefore
 	env.Status.NamespaceName = want
+	expires := metav1.NewTime(env.CreationTimestamp.Add(env.Spec.TTL.Duration))
+	if env.Status.ExpiresAt == nil || !env.Status.ExpiresAt.Equal(&expires) {
+		env.Status.ExpiresAt = &expires
+		changed = true
+	}
 	changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
 		Type:               "NamespaceReady",
 		Status:             metav1.ConditionTrue,
@@ -202,6 +232,15 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			ObservedGeneration: env.Generation,
 		}) || changed
 	}
+	if env.Status.ExpiresAt != nil && r.now().After(env.Status.ExpiresAt.Time) {
+		changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+			Type:               "Expired",
+			Status:             metav1.ConditionTrue,
+			Reason:             "TTLPassed",
+			Message:            "TTL passed; the environment is deleted after the grace period",
+			ObservedGeneration: env.Generation,
+		}) || changed
+	}
 	if changed {
 		if err := r.Status().Update(ctx, &env); err != nil {
 			return ctrl.Result{}, fmt.Errorf("update status: %w", err)
@@ -209,10 +248,19 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Periodic re-check: guardrails or the namespace may change without an
-	// Environment event. While waiting for the workload, poll sooner.
+	// Environment event. While waiting for the workload, poll sooner; never
+	// sleep past the expiry deadline.
 	requeue := requeuePeriodic
-	if env.Status.Phase == platformv1alpha1.PhaseConfiguring || env.Status.Phase == platformv1alpha1.PhaseVerifying {
+	if env.Status.Phase == platformv1alpha1.PhaseConfiguring || env.Status.Phase == platformv1alpha1.PhaseVerifying || env.Status.Phase == platformv1alpha1.PhaseExpiring {
 		requeue = requeueWhileWaiting
+	}
+	if env.Status.ExpiresAt != nil {
+		if until := env.Status.ExpiresAt.Sub(r.now()); until < requeue {
+			requeue = until
+			if requeue <= 0 {
+				requeue = requeueWhileWaiting
+			}
+		}
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
