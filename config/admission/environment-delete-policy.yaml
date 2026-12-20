@@ -1,0 +1,28 @@
+# The controller may delete an Environment only once the expiry path has
+# recorded the Expiring phase. A bug that deletes a live Environment (and then
+# its namespace through the guarded cleanup) is refused by the API server.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sandbar-environment-controller-delete
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["platform.sandbar.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["DELETE"]
+        resources: ["environments"]
+  validations:
+    - expression: >
+        request.userInfo.username != 'system:serviceaccount:sandbar-system:sandbar-controller-manager' ||
+        (has(oldObject.status.phase) && oldObject.status.phase == 'Expiring')
+      message: "the Sandbar controller may only delete an Environment that has reached Expiring"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sandbar-environment-controller-delete
+spec:
+  policyName: sandbar-environment-controller-delete
+  validationActions: [Deny]
