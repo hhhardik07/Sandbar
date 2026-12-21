@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,7 +36,11 @@ func (r *EnvironmentReconciler) detectDrift(ctx context.Context, nsName string, 
 			}
 			return false, "", fmt.Errorf("get %s %s: %w", want.GetObjectKind().GroupVersionKind().Kind, want.GetName(), err)
 		}
-		details = append(details, ownedFieldDrift(want, got)...)
+		scaled, serr := r.autoscaled(ctx, nsName, want)
+		if serr != nil {
+			return false, "", serr
+		}
+		details = append(details, ownedFieldDrift(want, got, scaled)...)
 	}
 	if len(details) > 0 {
 		return true, strings.Join(details, "; "), nil
@@ -43,14 +48,34 @@ func (r *EnvironmentReconciler) detectDrift(ctx context.Context, nsName string, 
 	return false, "", nil
 }
 
+// autoscaled reports whether an HPA manages this Deployment. Replicas are then
+// the HPA's field, not Sandbar's, so a scale change is not drift.
+func (r *EnvironmentReconciler) autoscaled(ctx context.Context, nsName string, want client.Object) (bool, error) {
+	d, ok := want.(*appsv1.Deployment)
+	if !ok {
+		return false, nil
+	}
+	var list autoscalingv2.HorizontalPodAutoscalerList
+	if err := r.List(ctx, &list, client.InNamespace(nsName)); err != nil {
+		return false, fmt.Errorf("list horizontalpodautoscalers in %s: %w", nsName, err)
+	}
+	for _, hpa := range list.Items {
+		ref := hpa.Spec.ScaleTargetRef
+		if ref.Kind == "Deployment" && ref.Name == d.Name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ownedFieldDrift lists the fields Sandbar owns whose live value differs from
 // the desired one. This is the drift rule table.
-func ownedFieldDrift(want, got client.Object) []string {
+func ownedFieldDrift(want, got client.Object, autoscaled bool) []string {
 	var out []string
 	switch w := want.(type) {
 	case *appsv1.Deployment:
 		g := got.(*appsv1.Deployment)
-		if g.Spec.Replicas == nil || *g.Spec.Replicas != *w.Spec.Replicas {
+		if !autoscaled && (g.Spec.Replicas == nil || *g.Spec.Replicas != *w.Spec.Replicas) {
 			out = append(out, "spec.replicas")
 		}
 		if len(g.Spec.Template.Spec.Containers) != len(w.Spec.Template.Spec.Containers) {
