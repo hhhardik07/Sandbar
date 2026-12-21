@@ -96,10 +96,15 @@ func (r *EnvironmentReconciler) verifyIsolation(ctx context.Context, env *platfo
 		if err != nil {
 			return false, false, "", err
 		}
-		_ = r.Delete(ctx, probe)
-		return true, parseIsolationLogs(logs), strings.Join(strings.Fields(logs), " "), nil
+		isolated := parseIsolationLogs(logs)
+		if isolated {
+			// Only a passing probe is removed, so a failed one stays put and a
+			// broken CNI does not spin a new pod every requeue.
+			_ = r.Delete(ctx, probe)
+		}
+		return true, isolated, strings.Join(strings.Fields(logs), " "), nil
 	case corev1.PodFailed:
-		_ = r.Delete(ctx, probe)
+		// Keep the failed pod as evidence; the condition reports why.
 		return true, false, "probe failed: " + probe.Status.Message, nil
 	}
 	return false, false, "probe running", nil
