@@ -1,6 +1,10 @@
 package state
 
-import platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
+import (
+	"slices"
+
+	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
+)
 
 // transitions lists the allowed phase changes. The zero phase is the start.
 // Failed may retry into any active phase; Rejected is terminal.
@@ -24,10 +28,5 @@ func CanTransition(from, to platformv1alpha1.EnvironmentPhase) bool {
 	if from == to {
 		return true
 	}
-	for _, p := range transitions[from] {
-		if p == to {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(transitions[from], to)
 }
