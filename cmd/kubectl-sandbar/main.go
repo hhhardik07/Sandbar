@@ -24,13 +24,8 @@ import (
 	"github.com/hhhardik07/Sandbar/internal/planner"
 )
 
-// Ownership markers and the grace period are unexported in the controller
-// package; the CLI reads the same values.
-const (
-	markerManaged        = "platform.sandbar.dev/managed"
-	markerEnvironmentUID = "platform.sandbar.dev/environment-uid"
-	gracePeriod          = 2 * time.Minute
-)
+// Ownership markers and the grace period live in the controller package so the
+// CLI cannot drift from the values the controller actually uses.
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -51,7 +46,7 @@ func run(ctx context.Context, args []string, c client.Client) error {
 		}
 	}
 	if len(args) == 0 {
-		return fmt.Errorf("usage: kubectl sandbar <plan|cleanup plan|explain|status> ...")
+		return fmt.Errorf("usage: kubectl sandbar <plan|cleanup plan|explain|status>")
 	}
 	switch args[0] {
 	case "plan":
@@ -116,8 +111,8 @@ func observe(ctx context.Context, c client.Client, name string) (planner.Observe
 	err := c.Get(ctx, client.ObjectKey{Name: name}, ns)
 	if err == nil {
 		obs.NamespaceExists = true
-		obs.Managed = ns.Labels[markerManaged] == "true"
-		obs.EnvironmentUID = ns.Labels[markerEnvironmentUID]
+		obs.Managed = ns.Labels[controller.MarkerManaged] == "true"
+		obs.EnvironmentUID = ns.Labels[controller.MarkerEnvironmentUID]
 	} else if client.IgnoreNotFound(err) != nil {
 		return obs, nil, fmt.Errorf("get namespace %s: %w", name, err)
 	}
@@ -135,10 +130,12 @@ func planEnv(ctx context.Context, c client.Client, name string) error {
 		return err
 	}
 	deleting := env.DeletionTimestamp != nil ||
-		env.Status.Phase == platformv1alpha1.PhaseExpiring ||
 		env.Status.Phase == platformv1alpha1.PhaseCleaning
 	actions := planner.Plan(planner.Desired{Namespace: nsName, UID: string(env.UID), Deleting: deleting}, obs)
 	fmt.Printf("Environment %s (phase %s, namespace %s)\n", env.Name, env.Status.Phase, nsName)
+	if env.Status.Phase == platformv1alpha1.PhaseExpiring && !deleting {
+		fmt.Println("note: TTL passed; deletion starts after the grace period")
+	}
 	if len(actions) == 0 {
 		fmt.Println("no actions: namespace matches the desired state")
 		return nil
@@ -168,7 +165,7 @@ func planFile(ctx context.Context, c client.Client, path string) error {
 	dry.UID = ""
 	if err := c.Create(ctx, dry, client.DryRunAll); err != nil {
 		fmt.Printf("  denied by the API server: %v\n", err)
-		return nil
+		return fmt.Errorf("admission denied")
 	}
 	fmt.Println("  accepted by the API server (server-side dry run, nothing stored)")
 	return nil
@@ -187,17 +184,18 @@ func cleanupPlan(ctx context.Context, c client.Client, name string) error {
 	fmt.Printf("Environment %s (phase %s)\n", env.Name, env.Status.Phase)
 	fmt.Printf("namespace: %s\n", nsName)
 	if obs.NamespaceExists {
-		fmt.Printf("ownership: managed=%q environment-uid=%q\n", ns.Labels[markerManaged], ns.Labels[markerEnvironmentUID])
+		fmt.Printf("ownership: managed=%q environment-uid=%q\n",
+			ns.Labels[controller.MarkerManaged], ns.Labels[controller.MarkerEnvironmentUID])
 	} else {
 		fmt.Println("ownership: namespace does not exist")
 	}
 	if env.Status.ExpiresAt != nil {
 		exp := env.Status.ExpiresAt.Time
 		state := "not expired"
-		if now := time.Now(); now.After(exp.Add(gracePeriod)) {
+		if now := time.Now(); now.After(exp.Add(controller.ExpiryGracePeriod)) {
 			state = "grace period passed; deletion allowed"
 		} else if now.After(exp) {
-			state = fmt.Sprintf("in grace period (%s left)", exp.Add(gracePeriod).Sub(now).Round(time.Second))
+			state = fmt.Sprintf("in grace period (%s left)", exp.Add(controller.ExpiryGracePeriod).Sub(now).Round(time.Second))
 		}
 		fmt.Printf("expires: %s (%s)\n", exp.Format(time.RFC3339), state)
 	}
@@ -224,20 +222,24 @@ func explain(ctx context.Context, c client.Client, name string) error {
 	fmt.Printf("phase        %s\n", env.Status.Phase)
 	fmt.Printf("namespace    %s\n", env.Status.NamespaceName)
 	if env.Status.ExpiresAt != nil {
-		fmt.Printf("expiresAt    %s\n", env.Status.ExpiresAt.Time.Format(time.RFC3339))
+		fmt.Printf("expiresAt    %s\n", env.Status.ExpiresAt.Format(time.RFC3339))
 	}
 	fmt.Println("conditions:")
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	for _, cond := range env.Status.Conditions {
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", cond.Type, cond.Status, cond.Reason,
-			cond.LastTransitionTime.Time.Format(time.RFC3339), cond.Message)
+		if _, err := fmt.Fprintf(tw, "  %s	%s	%s	%s	%s\n", cond.Type, cond.Status, cond.Reason,
+			cond.LastTransitionTime.Format(time.RFC3339), cond.Message); err != nil {
+			return err
+		}
 	}
 	return tw.Flush()
 }
 
 func status(ctx context.Context, c client.Client, name string) error {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tPHASE\tNAMESPACE\tTTL\tEXPIRES")
+	if _, err := fmt.Fprintln(tw, "NAME	PHASE	NAMESPACE	TTL	EXPIRES"); err != nil {
+		return err
+	}
 	if name != "" {
 		var env platformv1alpha1.Environment
 		if err := c.Get(ctx, client.ObjectKey{Name: name}, &env); err != nil {
@@ -263,9 +265,10 @@ func status(ctx context.Context, c client.Client, name string) error {
 func printStatusRow(tw *tabwriter.Writer, env *platformv1alpha1.Environment) error {
 	expires := "-"
 	if env.Status.ExpiresAt != nil {
-		expires = env.Status.ExpiresAt.Time.Format(time.RFC3339)
+		expires = env.Status.ExpiresAt.Format(time.RFC3339)
 	}
-	_, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", env.Name, env.Status.Phase, env.Status.NamespaceName, env.Spec.TTL.Duration, expires)
+	_, err := fmt.Fprintf(tw, "%s	%s	%s	%s	%s\n",
+		env.Name, env.Status.Phase, env.Status.NamespaceName, env.Spec.TTL.Duration, expires)
 	return err
 }
 
