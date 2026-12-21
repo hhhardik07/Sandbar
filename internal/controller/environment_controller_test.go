@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -56,6 +57,28 @@ func reconcileEnv(ctx context.Context, name string, now ...time.Time) error {
 	}
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
 	return err
+}
+
+// finalizeNamespace drives the envtest namespace to fully deleted: envtest runs
+// no namespace controller, so clearing spec.finalizers via the finalize
+// subresource stands in for the cascade.
+func finalizeNamespace(ctx context.Context, name string) {
+	cs, err := kubernetes.NewForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	ns := &corev1.Namespace{}
+	err = k8sClient.Get(ctx, client.ObjectKey{Name: name}, ns)
+	if client.IgnoreNotFound(err) != nil {
+		Expect(err).NotTo(HaveOccurred())
+	}
+	if err != nil {
+		return
+	}
+	ns.Spec.Finalizers = nil
+	_, err = cs.CoreV1().Namespaces().Finalize(ctx, ns, metav1.UpdateOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	// The finalize call turns the namespace Terminating; delete to complete it.
+	_ = k8sClient.Delete(ctx, ns)
+	Expect(client.IgnoreNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name}, ns))).To(Succeed())
 }
 
 var _ = Describe("Environment Controller", func() {
@@ -395,6 +418,153 @@ var _ = Describe("Environment Controller", func() {
 			Expect(k8sClient.Create(ctx, second)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, second) })
 			Expect(NamespaceName(second)).NotTo(Equal(firstNS))
+		})
+
+		It("retains an AuditRecord after the Environment is gone", func() {
+			env := validEnvironment("lifecycle-audit")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: NamespaceName(env)}})
+				// The retained record outlives the Environment on purpose; remove it
+				// so the next spec starts clean.
+				var list platformv1alpha1.AuditRecordList
+				_ = k8sClient.List(ctx, &list, client.MatchingLabels{MarkerEnvironmentUID: string(env.UID)})
+				for i := range list.Items {
+					_ = k8sClient.Delete(ctx, &list.Items[i])
+				}
+			})
+
+			// Provision, then simulate the namespace disappearing (envtest has no
+			// namespace controller to finish the cascade).
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, &platformv1alpha1.Environment{})).To(Succeed())
+
+			Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed()) // requests namespace deletion
+			finalizeNamespace(ctx, NamespaceName(env))
+
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			// The Environment is gone, the record remains.
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, &platformv1alpha1.Environment{}))).To(BeTrue())
+			var list platformv1alpha1.AuditRecordList
+			Expect(k8sClient.List(ctx, &list, client.MatchingLabels{MarkerEnvironmentUID: string(env.UID)})).To(Succeed())
+			Expect(list.Items).To(HaveLen(1))
+			rec := list.Items[0]
+			Expect(rec.Spec.EnvironmentName).To(Equal(env.Name))
+			Expect(rec.Spec.Owner).To(Equal(env.Spec.Owner))
+			Expect(rec.Spec.Template).To(Equal(env.Spec.Template))
+			Expect(rec.Spec.Outcome).To(Equal(platformv1alpha1.AuditOutcomeCleanedUp))
+			Expect(rec.Spec.CleanupReason).To(Equal(platformv1alpha1.CleanupReasonDeletedByUser))
+			Expect(rec.Spec.NamespaceName).To(Equal(NamespaceName(env)))
+			Expect(rec.Spec.Actions).NotTo(BeEmpty())
+
+			// The record is immutable: the API server rejects an update.
+			rec.Spec.Outcome = "Edited"
+			Expect(k8sClient.Update(ctx, &rec)).NotTo(Succeed())
+		})
+
+		It("writes TTLExpired as the cleanup reason on expiry, and no record before cleanup", func() {
+			env := validEnvironment("lifecycle-audit-ttl")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: NamespaceName(env)}})
+				var list platformv1alpha1.AuditRecordList
+				_ = k8sClient.List(ctx, &list, client.MatchingLabels{MarkerEnvironmentUID: string(env.UID)})
+				for i := range list.Items {
+					_ = k8sClient.Delete(ctx, &list.Items[i])
+				}
+			})
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			exp := got.Status.ExpiresAt.Time
+
+			// Expire: phase Expiring, then the delete request lands.
+			Expect(reconcileEnv(ctx, env.Name, exp.Add(time.Minute))).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name, exp.Add(ExpiryGracePeriod+time.Minute))).To(Succeed())
+
+			// The namespace still exists (envtest has no namespace controller), so
+			// cleanup must NOT have written a success record yet.
+			var list platformv1alpha1.AuditRecordList
+			Expect(k8sClient.List(ctx, &list, client.MatchingLabels{MarkerEnvironmentUID: string(env.UID)})).To(Succeed())
+			Expect(list.Items).To(BeEmpty())
+
+			// Reconcile the deletion: phase Cleaning, namespace delete requested.
+			Expect(reconcileEnv(ctx, env.Name, exp.Add(ExpiryGracePeriod+2*time.Minute))).To(Succeed())
+
+			// Now remove the namespace and let cleanup finish.
+			finalizeNamespace(ctx, NamespaceName(env))
+
+			Expect(reconcileEnv(ctx, env.Name, exp.Add(ExpiryGracePeriod+3*time.Minute))).To(Succeed())
+			Expect(k8sClient.List(ctx, &list, client.MatchingLabels{MarkerEnvironmentUID: string(env.UID)})).To(Succeed())
+			Expect(list.Items).To(HaveLen(1))
+			Expect(list.Items[0].Spec.CleanupReason).To(Equal(platformv1alpha1.CleanupReasonTTLExpired))
+		})
+
+		It("surfaces a reconcile error as Degraded and phase Failed", func() {
+			env := validEnvironment("lifecycle-degraded")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, env) })
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			// An unapproved template makes applyTemplate fail, which must show up
+			// in status rather than only in the controller log.
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, env)).To(Succeed())
+			env.Spec.Template = "nope-v1"
+			Expect(k8sClient.Update(ctx, env)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(MatchError(ContainSubstring("approved catalog")))
+
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(got.Status.Phase).To(Equal(platformv1alpha1.PhaseFailed))
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions, "Degraded")).To(BeTrue())
+			cond := meta.FindStatusCondition(got.Status.Conditions, "Degraded")
+			Expect(cond.Message).To(ContainSubstring("approved catalog"))
+		})
+
+		It("keeps a failed probe instead of recreating it every requeue", func() {
+			env := validEnvironment("lifecycle-probe")
+			Expect(k8sClient.Create(ctx, env)).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, env)
+				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: NamespaceName(env)}})
+			})
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+
+			// Put the environment in Verifying, and fake a failed probe pod.
+			got := &platformv1alpha1.Environment{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			got.Status.Phase = platformv1alpha1.PhaseVerifying
+			Expect(k8sClient.Status().Update(ctx, got)).To(Succeed())
+
+			probe := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      probeName(env),
+					Namespace: NamespaceName(env),
+					Labels:    map[string]string{MarkerEnvironmentUID: string(env.UID)},
+				},
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers:    []corev1.Container{{Name: "probe", Image: "busybox:1.36"}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, probe)).To(Succeed())
+			probe.Status.Phase = corev1.PodFailed
+			probe.Status.Message = "boom"
+			Expect(k8sClient.Status().Update(ctx, probe)).To(Succeed())
+
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			Expect(reconcileEnv(ctx, env.Name)).To(Succeed())
+			// The failed probe pod is still there: no recreate loop, and the
+			// condition reports the failure.
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: probeName(env), Namespace: NamespaceName(env)}, &corev1.Pod{})).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: env.Name}, got)).To(Succeed())
+			Expect(meta.IsStatusConditionFalse(got.Status.Conditions, "Isolated")).To(BeTrue())
 		})
 	})
 
