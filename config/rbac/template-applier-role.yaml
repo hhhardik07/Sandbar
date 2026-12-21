@@ -1,0 +1,17 @@
+# The permissions the approved template needs inside an environment namespace.
+# It is a ClusterRole so the controller can bind it without being able to
+# create or modify roles (bind is granted only for this exact name).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: sandbar
+    app.kubernetes.io/managed-by: kustomize
+  name: template-applier
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "create", "patch"]
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["get", "list", "watch", "create", "patch"]
