@@ -1,0 +1,10 @@
+# Admission policies are cluster-scoped and their names are referenced verbatim
+# by the scripts and tests, so the default overlay's namePrefix/namespace must
+# not rewrite them.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- environment-owner-policy.yaml
+- environment-delete-policy.yaml
+- namespace-marker-protection.yaml
+- namespace-delete-guard.yaml
