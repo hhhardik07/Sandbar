@@ -90,7 +90,21 @@ var _ = BeforeSuite(func() {
 
 	By("installing the admission policies")
 	applyManifests(filepath.Join("..", "..", "config", "admission", "environment-owner-policy.yaml"))
+	// The overlay names this ClusterRole with the sandbar- prefix; envtest runs
+	// the raw manifests, so install it under the name the controller binds.
+	applyRenamed(filepath.Join("..", "..", "config", "rbac", "template-applier-role.yaml"), "sandbar-template-applier")
 })
+
+// applyRenamed creates the objects in path, overriding the metadata.name of the
+// first object with name.
+func applyRenamed(path, name string) {
+	data, err := os.ReadFile(path)
+	Expect(err).NotTo(HaveOccurred())
+	var u unstructured.Unstructured
+	Expect(yaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096).Decode(&u)).To(Succeed())
+	u.SetName(name)
+	Expect(k8sClient.Create(ctx, &u)).To(Succeed())
+}
 
 // applyManifests creates every object in the given YAML files.
 func applyManifests(paths ...string) {
