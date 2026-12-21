@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
+	"github.com/hhhardik07/Sandbar/internal/controller"
 )
 
 func testClient(t *testing.T, objs ...client.Object) client.Client {
@@ -50,16 +52,23 @@ func capture(t *testing.T, f func() error) (string, error) {
 	}
 	os.Stdout = w
 	runErr := f()
-	w.Close()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
 	os.Stdout = old
 	out, _ := io.ReadAll(r)
 	return string(out), runErr
 }
 
+const (
+	planCmd    = "plan"
+	testNSName = "kp-auth-refactor-11111111"
+)
+
 func TestPlanEnvMissingNamespace(t *testing.T) {
 	env := testEnv()
 	c := testClient(t, env)
-	out, err := capture(t, func() error { return run(context.Background(), []string{"plan", env.Name}, c) })
+	out, err := capture(t, func() error { return run(context.Background(), []string{planCmd, env.Name}, c) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +79,12 @@ func TestPlanEnvMissingNamespace(t *testing.T) {
 
 func TestPlanEnvOwnedNamespaceNoActions(t *testing.T) {
 	env := testEnv()
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kp-auth-refactor-11111111", Labels: map[string]string{
-		markerManaged:        "true",
-		markerEnvironmentUID: string(env.UID),
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNSName, Labels: map[string]string{
+		controller.MarkerManaged:        "true",
+		controller.MarkerEnvironmentUID: string(env.UID),
 	}}}
 	c := testClient(t, env, ns)
-	out, err := capture(t, func() error { return run(context.Background(), []string{"plan", env.Name}, c) })
+	out, err := capture(t, func() error { return run(context.Background(), []string{planCmd, env.Name}, c) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,9 +95,9 @@ func TestPlanEnvOwnedNamespaceNoActions(t *testing.T) {
 
 func TestCleanupPlanUnownedRefuses(t *testing.T) {
 	env := testEnv()
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kp-auth-refactor-11111111"}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNSName}}
 	c := testClient(t, env, ns)
-	out, err := capture(t, func() error { return run(context.Background(), []string{"cleanup", "plan", env.Name}, c) })
+	out, err := capture(t, func() error { return run(context.Background(), []string{"cleanup", planCmd, env.Name}, c) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,12 +111,12 @@ func TestCleanupPlanUnownedRefuses(t *testing.T) {
 
 func TestCleanupPlanOwnedDeletes(t *testing.T) {
 	env := testEnv()
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kp-auth-refactor-11111111", Labels: map[string]string{
-		markerManaged:        "true",
-		markerEnvironmentUID: string(env.UID),
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNSName, Labels: map[string]string{
+		controller.MarkerManaged:        "true",
+		controller.MarkerEnvironmentUID: string(env.UID),
 	}}}
 	c := testClient(t, env, ns)
-	out, err := capture(t, func() error { return run(context.Background(), []string{"cleanup", "plan", env.Name}, c) })
+	out, err := capture(t, func() error { return run(context.Background(), []string{"cleanup", planCmd, env.Name}, c) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +159,7 @@ spec:
 		t.Fatal(err)
 	}
 	c := testClient(t)
-	out, err := capture(t, func() error { return run(context.Background(), []string{"plan", "-f", path}, c) })
+	out, err := capture(t, func() error { return run(context.Background(), []string{planCmd, "-f", path}, c) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,5 +168,27 @@ spec:
 	}
 	if !strings.Contains(out, "ADMISSION DRY-RUN") {
 		t.Fatalf("expected admission dry-run section, got:\n%s", out)
+	}
+}
+
+func TestPlanExpiringIsNotADeletionYet(t *testing.T) {
+	env := testEnv()
+	env.Status.Phase = platformv1alpha1.PhaseExpiring
+	exp := metav1.NewTime(time.Now().Add(time.Minute))
+	env.Status.ExpiresAt = &exp
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNSName, Labels: map[string]string{
+		controller.MarkerManaged:        controller.MarkerManagedValue,
+		controller.MarkerEnvironmentUID: string(env.UID),
+	}}}
+	c := testClient(t, env, ns)
+	out, err := capture(t, func() error { return run(context.Background(), []string{planCmd, env.Name}, c) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "DeleteNamespace") {
+		t.Fatalf("expiring before the grace period must not plan a delete, got:\n%s", out)
+	}
+	if !strings.Contains(out, "grace period") {
+		t.Fatalf("expected a grace-period note, got:\n%s", out)
 	}
 }
