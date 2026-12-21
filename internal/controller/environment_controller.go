@@ -82,9 +82,8 @@ func (r *EnvironmentReconciler) now() time.Time {
 	return time.Now()
 }
 
-// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch;update;delete
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=resourcequotas,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=limitranges,verbs=get;list;watch;create
@@ -92,7 +91,8 @@ func (r *EnvironmentReconciler) now() time.Time {
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=sandbar-template-applier
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=impersonate
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
@@ -416,18 +416,13 @@ func (r *EnvironmentReconciler) ensureGuardrails(ctx context.Context, nsName str
 			},
 		},
 		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: nsName}},
-		// What the template is allowed to do, and nothing more.
-		&rbacv1.Role{
-			ObjectMeta: metav1.ObjectMeta{Name: "template-applier", Namespace: nsName},
-			Rules: []rbacv1.PolicyRule{
-				{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"get", "list", "watch", "create", "patch"}},
-				{APIGroups: []string{""}, Resources: []string{"services"}, Verbs: []string{"get", "list", "watch", "create", "patch"}},
-			},
-		},
+		// What the template is allowed to do, and nothing more. The permissions
+		// live in a ClusterRole shipped with the manager; the controller can
+		// bind that one name and nothing else, so no escalation path exists.
 		&rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "template-applier", Namespace: nsName},
 			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "app", Namespace: nsName}},
-			RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: "template-applier"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "sandbar-template-applier"},
 		},
 	}
 	for _, obj := range objects {
