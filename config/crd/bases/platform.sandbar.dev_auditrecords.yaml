@@ -1,0 +1,128 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: auditrecords.platform.sandbar.dev
+spec:
+  group: platform.sandbar.dev
+  names:
+    kind: AuditRecord
+    listKind: AuditRecordList
+    plural: auditrecords
+    singular: auditrecord
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.environmentName
+      name: Environment
+      type: string
+    - jsonPath: .spec.outcome
+      name: Outcome
+      type: string
+    - jsonPath: .spec.cleanupReason
+      name: Reason
+      type: string
+    - jsonPath: .spec.recordedAt
+      name: Recorded
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: AuditRecord is the Schema for the auditrecords API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec is the immutable audit payload
+            properties:
+              actions:
+                description: actions lists what the controller did during cleanup.
+                items:
+                  type: string
+                type: array
+              cleanupReason:
+                description: cleanupReason is why the Environment was removed (TTL
+                  expiry or user deletion).
+                type: string
+              createdAt:
+                description: createdAt is when the Environment was created.
+                format: date-time
+                type: string
+              environmentName:
+                description: environmentName is the Environment's metadata.name.
+                type: string
+              environmentUID:
+                description: environmentUID is the Environment's metadata.uid.
+                type: string
+              errors:
+                description: errors lists anything that went wrong before the terminal
+                  outcome.
+                items:
+                  type: string
+                type: array
+              expiresAt:
+                description: expiresAt is when the Environment's TTL was due.
+                format: date-time
+                type: string
+              namespaceName:
+                description: namespaceName is the derived namespace, if one was ever
+                  provisioned.
+                type: string
+              outcome:
+                description: outcome is the cleanup result (CleanedUp on success).
+                type: string
+              owner:
+                description: owner is the Environment's spec.owner.
+                type: string
+              policyDecision:
+                description: policyDecision describes the admission and cleanup guard
+                  that applied.
+                type: string
+              recordedAt:
+                description: recordedAt is when the terminal record was written.
+                format: date-time
+                type: string
+              template:
+                description: template is the versioned template name the Environment
+                  used.
+                type: string
+            required:
+            - cleanupReason
+            - createdAt
+            - environmentName
+            - environmentUID
+            - outcome
+            - owner
+            - policyDecision
+            - recordedAt
+            - template
+            type: object
+            x-kubernetes-validations:
+            - message: audit records are immutable
+              rule: self == oldSelf
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}
