@@ -175,7 +175,7 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 
 .PHONY: deploy-admission
 deploy-admission: ## Install the admission policies (kept out of the overlay: namePrefix would rename them).
-	"$(KUBECTL)" apply -f config/admission/
+	"$(KUSTOMIZE)" build config/admission | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
