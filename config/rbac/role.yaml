@@ -83,6 +83,15 @@ rules:
 - apiGroups:
   - platform.sandbar.dev
   resources:
+  - auditrecords
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - platform.sandbar.dev
+  resources:
   - environments
   verbs:
   - delete
