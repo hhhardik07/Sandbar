@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/rest"
@@ -45,19 +47,24 @@ import (
 )
 
 const (
-	// cleanupFinalizer keeps the Environment object alive until owned resources are gone.
-	cleanupFinalizer = "platform.sandbar.dev/cleanup"
-	// markerManaged and markerEnvironmentUID mark namespaces created by Sandbar.
-	markerManaged        = "platform.sandbar.dev/managed"
-	markerEnvironmentUID = "platform.sandbar.dev/environment-uid"
+	// CleanupFinalizer keeps the Environment object alive until owned resources are gone.
+	CleanupFinalizer = "platform.sandbar.dev/cleanup"
+	// MarkerManaged and MarkerEnvironmentUID mark namespaces created by Sandbar.
+	MarkerManaged        = "platform.sandbar.dev/managed"
+	MarkerManagedValue   = "true"
+	MarkerEnvironmentUID = "platform.sandbar.dev/environment-uid"
+	// ExpiryGracePeriod is how long an expired Environment may still run before deletion.
+	ExpiryGracePeriod = 2 * time.Minute
+	// workloadServiceAccount is the per-environment identity the template runs as.
+	workloadServiceAccount = "app"
+	// sampleApp is the workload name in the sample-app-v1 template.
+	sampleApp = "sample-app"
 	// requeueWhileDeleting is how often cleanup re-checks that a namespace is gone.
 	requeueWhileDeleting = 2 * time.Second
 	// requeueWhileWaiting is how often we re-check while waiting for the workload.
 	requeueWhileWaiting = 5 * time.Second
 	// requeuePeriodic re-checks guardrails and the namespace even without events.
 	requeuePeriodic = 10 * time.Minute
-	// gracePeriod is how long an expired Environment may still run before deletion.
-	gracePeriod = 2 * time.Minute
 	// cleanupBlockedAfter is when a terminating namespace is reported as stuck.
 	cleanupBlockedAfter = 5 * time.Minute
 	// requeueBlocked is the slow poll for a stuck namespace.
@@ -97,6 +104,7 @@ func (r *EnvironmentReconciler) now() time.Time {
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch
 
 // Reconcile keeps one marked namespace per Environment in sync with it.
 func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -112,8 +120,8 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	phaseBefore := env.Status.Phase
 
-	if !controllerutil.ContainsFinalizer(&env, cleanupFinalizer) {
-		controllerutil.AddFinalizer(&env, cleanupFinalizer)
+	if !controllerutil.ContainsFinalizer(&env, CleanupFinalizer) {
+		controllerutil.AddFinalizer(&env, CleanupFinalizer)
 		if err := r.Update(ctx, &env); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add finalizer: %w", err)
 		}
@@ -126,35 +134,22 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if got := env.Status.NamespaceName; got != "" && got != want {
 		return ctrl.Result{}, fmt.Errorf("status namespace %q does not match derived name %q", got, want)
 	}
-
 	ns := &corev1.Namespace{}
-	err := r.Get(ctx, client.ObjectKey{Name: want}, ns)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", want, err)
+	exists, err := r.getNamespace(ctx, want, ns)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 	observed := planner.Observed{
-		NamespaceExists: err == nil,
-		Managed:         ns.Labels[markerManaged] == "true",
-		EnvironmentUID:  ns.Labels[markerEnvironmentUID],
+		NamespaceExists: exists,
+		Managed:         ns.Labels[MarkerManaged] == MarkerManagedValue,
+		EnvironmentUID:  ns.Labels[MarkerEnvironmentUID],
 	}
 	for _, a := range planner.Plan(planner.Desired{Namespace: want, UID: string(env.UID)}, observed) {
 		switch a.Type {
 		case planner.CreateNamespace:
-			ns = &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-				Name: want,
-				Labels: map[string]string{
-					markerManaged:        "true",
-					markerEnvironmentUID: string(env.UID),
-					// Pod Security Admission: block clearly unsafe pods, warn on the rest.
-					"pod-security.kubernetes.io/enforce": "baseline",
-					"pod-security.kubernetes.io/audit":   "restricted",
-					"pod-security.kubernetes.io/warn":    "restricted",
-				},
-			}}
-			if err := r.Create(ctx, ns); err != nil {
-				return ctrl.Result{}, fmt.Errorf("create namespace %s: %w", want, err)
+			if err := r.createNamespace(ctx, want, &env, a.Reason); err != nil {
+				return ctrl.Result{}, err
 			}
-			log.Info("created namespace", "namespace", want, "reason", a.Reason)
 		case planner.Blocked:
 			// Never adopt or relabel an existing namespace.
 			return ctrl.Result{}, fmt.Errorf("namespace %s: %s", a.Target, a.Reason)
@@ -165,70 +160,45 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	advanceTo(&env, platformv1alpha1.PhaseProvisioning)
+	log.V(1).Info("namespace provisioned", "namespace", want)
 
-	// Drift is detect-only: check before applying, and do not re-apply over it.
-	driftChecked, drifted, driftDetail := false, false, ""
-	if env.Status.Phase == platformv1alpha1.PhaseReady || env.Status.Phase == platformv1alpha1.PhaseDrifted {
-		var err error
-		drifted, driftDetail, err = r.detectDrift(ctx, want, &env)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		driftChecked = true
-		if drifted {
-			advanceTo(&env, platformv1alpha1.PhaseDrifted)
-		} else {
-			driftDetail = ""
-			advanceTo(&env, platformv1alpha1.PhaseReady)
-		}
-	}
-	if env.Status.Phase != platformv1alpha1.PhaseDrifted {
-		if err := r.applyTemplate(ctx, want, &env); err != nil {
-			return ctrl.Result{}, err
-		}
-		advanceTo(&env, platformv1alpha1.PhaseConfiguring)
-	}
-	ready, err := r.workloadReady(ctx, &env)
+	driftChecked, drifted, driftDetail, err := r.reconcileWorkload(ctx, want, &env)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if ready {
-		advanceTo(&env, platformv1alpha1.PhaseVerifying)
+	isoDone, isoOK, isoMsg, err := r.reconcileIsolation(ctx, &env)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	isoDone, isoOK, isoMsg := false, false, ""
-	if env.Status.Phase == platformv1alpha1.PhaseVerifying {
-		var err error
-		isoDone, isoOK, isoMsg, err = r.verifyIsolation(ctx, &env)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if isoDone && isoOK {
-			advanceTo(&env, platformv1alpha1.PhaseReady)
-		}
+	expired, err := r.reconcileExpiry(ctx, &env)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if expired {
+		return ctrl.Result{}, nil
 	}
 
-	// TTL: enter Expiring when the deadline passes, request deletion after the
-	// grace period. The guarded cleanup path handles the rest.
-	if env.Status.ExpiresAt != nil {
-		switch now := r.now(); {
-		case !now.Before(env.Status.ExpiresAt.Add(gracePeriod)):
-			// The delete guard policy requires the Expiring phase to be recorded first.
-			if env.Status.Phase != platformv1alpha1.PhaseExpiring {
-				advanceTo(&env, platformv1alpha1.PhaseExpiring)
-				if err := r.Status().Update(ctx, &env); err != nil {
-					return ctrl.Result{}, fmt.Errorf("update status: %w", err)
-				}
-			}
-			if err := r.Delete(ctx, &env); err != nil {
-				return ctrl.Result{}, fmt.Errorf("delete expired environment: %w", err)
-			}
-			return ctrl.Result{}, nil
-		case now.After(env.Status.ExpiresAt.Time):
-			advanceTo(&env, platformv1alpha1.PhaseExpiring)
+	changed := r.updateStatus(&env, want, phaseBefore, statusUpdate{driftChecked: driftChecked, drifted: drifted, driftDetail: driftDetail, isoDone: isoDone, isoOK: isoOK, isoMsg: isoMsg})
+	if changed {
+		if err := r.Status().Update(ctx, &env); err != nil {
+			return ctrl.Result{}, fmt.Errorf("update status: %w", err)
 		}
 	}
+	return ctrl.Result{RequeueAfter: r.nextRequeue(&env)}, nil
+}
 
+// statusUpdate carries the per-reconcile observations that go into status conditions.
+type statusUpdate struct {
+	driftChecked, drifted bool
+	driftDetail           string
+	isoDone, isoOK        bool
+	isoMsg                string
+}
+
+// updateStatus writes the namespace name, expiry and conditions onto env and
+// reports whether anything changed.
+func (r *EnvironmentReconciler) updateStatus(env *platformv1alpha1.Environment, want string, phaseBefore platformv1alpha1.EnvironmentPhase, u statusUpdate) bool {
 	changed := env.Status.NamespaceName != want || env.Status.Phase != phaseBefore
 	env.Status.NamespaceName = want
 	expires := metav1.NewTime(env.CreationTimestamp.Add(env.Spec.TTL.Duration))
@@ -250,29 +220,29 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Message:            "quota, limits, default-deny network policy and the workload service account exist",
 		ObservedGeneration: env.Generation,
 	}) || changed
-	if isoDone {
+	if u.isoDone {
 		st, reason := metav1.ConditionFalse, "ControlsFailed"
-		if isoOK {
+		if u.isoOK {
 			st, reason = metav1.ConditionTrue, "ControlsPassed"
 		}
 		changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
 			Type:               "Isolated",
 			Status:             st,
 			Reason:             reason,
-			Message:            isoMsg,
+			Message:            u.isoMsg,
 			ObservedGeneration: env.Generation,
 		}) || changed
 	}
-	if driftChecked {
+	if u.driftChecked {
 		st, reason := metav1.ConditionFalse, "InSync"
-		if drifted {
+		if u.drifted {
 			st, reason = metav1.ConditionTrue, "FieldConflict"
 		}
 		changed = meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
 			Type:               "Drifted",
 			Status:             st,
 			Reason:             reason,
-			Message:            driftDetail,
+			Message:            u.driftDetail,
 			ObservedGeneration: env.Generation,
 		}) || changed
 	}
@@ -285,15 +255,12 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			ObservedGeneration: env.Generation,
 		}) || changed
 	}
-	if changed {
-		if err := r.Status().Update(ctx, &env); err != nil {
-			return ctrl.Result{}, fmt.Errorf("update status: %w", err)
-		}
-	}
+	return changed
+}
 
-	// Periodic re-check: guardrails or the namespace may change without an
-	// Environment event. While waiting for the workload, poll sooner; never
-	// sleep past the expiry deadline.
+// nextRequeue decides how soon to reconcile again: soon while waiting for the
+// workload, never past the expiry deadline.
+func (r *EnvironmentReconciler) nextRequeue(env *platformv1alpha1.Environment) time.Duration {
 	requeue := requeuePeriodic
 	if env.Status.Phase == platformv1alpha1.PhaseConfiguring || env.Status.Phase == platformv1alpha1.PhaseVerifying || env.Status.Phase == platformv1alpha1.PhaseExpiring {
 		requeue = requeueWhileWaiting
@@ -306,14 +273,120 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			}
 		}
 	}
-	return ctrl.Result{RequeueAfter: requeue}, nil
+	return requeue
+}
+
+// getNamespace reports whether the namespace exists, filling ns when it does.
+func (r *EnvironmentReconciler) getNamespace(ctx context.Context, name string, ns *corev1.Namespace) (bool, error) {
+	err := r.Get(ctx, client.ObjectKey{Name: name}, ns)
+	if err == nil {
+		return true, nil
+	}
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return false, fmt.Errorf("get namespace %s: %w", name, err)
+}
+
+// createNamespace makes the owned namespace with its markers and security labels.
+func (r *EnvironmentReconciler) createNamespace(ctx context.Context, name string, env *platformv1alpha1.Environment, reason string) error {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: name,
+		Labels: map[string]string{
+			MarkerManaged:        MarkerManagedValue,
+			MarkerEnvironmentUID: string(env.UID),
+			// Pod Security Admission: block clearly unsafe pods, warn on the rest.
+			"pod-security.kubernetes.io/enforce": "baseline",
+			"pod-security.kubernetes.io/audit":   "restricted",
+			"pod-security.kubernetes.io/warn":    "restricted",
+		},
+	}}
+	if err := r.Create(ctx, ns); err != nil {
+		return fmt.Errorf("create namespace %s: %w", name, err)
+	}
+	logf.FromContext(ctx).Info("created namespace", "namespace", name, "reason", reason)
+	return nil
+}
+
+// reconcileWorkload applies the template and advances the phase; drift is
+// detect-only, so a drifted environment is not re-applied over.
+func (r *EnvironmentReconciler) reconcileWorkload(ctx context.Context, nsName string, env *platformv1alpha1.Environment) (driftChecked, drifted bool, driftDetail string, err error) {
+	if env.Status.Phase == platformv1alpha1.PhaseReady || env.Status.Phase == platformv1alpha1.PhaseDrifted {
+		drifted, driftDetail, err = r.detectDrift(ctx, nsName, env)
+		if err != nil {
+			return false, false, "", err
+		}
+		driftChecked = true
+		if drifted {
+			advanceTo(env, platformv1alpha1.PhaseDrifted)
+		} else {
+			driftDetail = ""
+			advanceTo(env, platformv1alpha1.PhaseReady)
+		}
+	}
+	if env.Status.Phase != platformv1alpha1.PhaseDrifted {
+		if err := r.applyTemplate(ctx, nsName, env); err != nil {
+			return driftChecked, drifted, driftDetail, err
+		}
+		advanceTo(env, platformv1alpha1.PhaseConfiguring)
+	}
+	ready, err := r.workloadReady(ctx, env)
+	if err != nil {
+		return driftChecked, drifted, driftDetail, err
+	}
+	if ready {
+		advanceTo(env, platformv1alpha1.PhaseVerifying)
+	}
+	return driftChecked, drifted, driftDetail, nil
+}
+
+// reconcileIsolation runs the probe while Verifying and marks Ready on success.
+func (r *EnvironmentReconciler) reconcileIsolation(ctx context.Context, env *platformv1alpha1.Environment) (done, isolated bool, detail string, err error) {
+	if env.Status.Phase != platformv1alpha1.PhaseVerifying {
+		return false, false, "", nil
+	}
+	done, isolated, detail, err = r.verifyIsolation(ctx, env)
+	if err != nil {
+		return false, false, "", err
+	}
+	if done && isolated {
+		advanceTo(env, platformv1alpha1.PhaseReady)
+	}
+	return done, isolated, detail, nil
+}
+
+// reconcileExpiry enforces the TTL: Expiring at the deadline, deletion request
+// after the grace period. It reports whether the object was deleted.
+func (r *EnvironmentReconciler) reconcileExpiry(ctx context.Context, env *platformv1alpha1.Environment) (bool, error) {
+	if env.Status.ExpiresAt == nil {
+		return false, nil
+	}
+	now := r.now()
+	if !now.After(env.Status.ExpiresAt.Time) {
+		return false, nil
+	}
+	if !now.Before(env.Status.ExpiresAt.Add(ExpiryGracePeriod)) {
+		// The delete guard policy requires the Expiring phase to be recorded first.
+		if env.Status.Phase != platformv1alpha1.PhaseExpiring {
+			advanceTo(env, platformv1alpha1.PhaseExpiring)
+			if err := r.Status().Update(ctx, env); err != nil {
+				return false, fmt.Errorf("update status: %w", err)
+			}
+		}
+		if err := r.Delete(ctx, env); err != nil {
+			return false, fmt.Errorf("delete expired environment: %w", err)
+		}
+		return true, nil
+	}
+	advanceTo(env, platformv1alpha1.PhaseExpiring)
+	return false, nil
 }
 
 // cleanup deletes only the namespace this Environment owns, then releases the finalizer.
 func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alpha1.Environment) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	if !controllerutil.ContainsFinalizer(env, cleanupFinalizer) {
+	if !controllerutil.ContainsFinalizer(env, CleanupFinalizer) {
 		return ctrl.Result{}, nil
 	}
 
@@ -321,14 +394,14 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 	// before status is written, so status may still be empty on deletion.
 	name := NamespaceName(env)
 	ns := &corev1.Namespace{}
-	err := r.Get(ctx, client.ObjectKey{Name: name}, ns)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("get namespace %s: %w", name, err)
+	exists, err := r.getNamespace(ctx, name, ns)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 	observed := planner.Observed{
-		NamespaceExists: err == nil,
-		Managed:         ns.Labels[markerManaged] == "true",
-		EnvironmentUID:  ns.Labels[markerEnvironmentUID],
+		NamespaceExists: exists,
+		Managed:         ns.Labels[MarkerManaged] == MarkerManagedValue,
+		EnvironmentUID:  ns.Labels[MarkerEnvironmentUID],
 	}
 	for _, a := range planner.Plan(planner.Desired{Namespace: name, UID: string(env.UID), Deleting: true}, observed) {
 		switch a.Type {
@@ -341,7 +414,8 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 				}
 			}
 			if ns.DeletionTimestamp.IsZero() {
-				if err := r.Delete(ctx, ns); err != nil {
+				uid := ns.UID
+				if err := r.Delete(ctx, ns, client.Preconditions{UID: &uid}); err != nil {
 					return ctrl.Result{}, fmt.Errorf("delete namespace %s: %w", name, err)
 				}
 				log.Info("deleting namespace", "namespace", name, "reason", a.Reason)
@@ -368,7 +442,7 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 		}
 	}
 
-	controllerutil.RemoveFinalizer(env, cleanupFinalizer)
+	controllerutil.RemoveFinalizer(env, CleanupFinalizer)
 	if err := r.Update(ctx, env); err != nil {
 		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 	}
@@ -415,13 +489,13 @@ func (r *EnvironmentReconciler) ensureGuardrails(ctx context.Context, nsName str
 				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 			},
 		},
-		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: nsName}},
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: workloadServiceAccount, Namespace: nsName}},
 		// What the template is allowed to do, and nothing more. The permissions
 		// live in a ClusterRole shipped with the manager; the controller can
 		// bind that one name and nothing else, so no escalation path exists.
 		&rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "template-applier", Namespace: nsName},
-			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "app", Namespace: nsName}},
+			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: workloadServiceAccount, Namespace: nsName}},
 			RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "sandbar-template-applier"},
 		},
 	}
@@ -452,11 +526,35 @@ func (r *EnvironmentReconciler) applyTemplate(ctx context.Context, nsName string
 		return fmt.Errorf("build template client: %w", err)
 	}
 	for _, obj := range objects {
-		if err := c.Patch(ctx, obj, client.Apply, client.FieldOwner(templateFieldOwner), client.ForceOwnership); err != nil {
+		ac, err := applyConfiguration(obj, r.Scheme)
+		if err != nil {
+			return err
+		}
+		if err := c.Apply(ctx, ac, client.FieldOwner(templateFieldOwner), client.ForceOwnership); err != nil {
 			return fmt.Errorf("apply %s %s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
 		}
 	}
 	return nil
+}
+
+// applyConfiguration converts a typed object into a server-side apply
+// configuration. Only the non-nil fields of the object are sent, so the
+// applier owns exactly what the template declares.
+func applyConfiguration(obj client.Object, scheme *runtime.Scheme) (runtime.ApplyConfiguration, error) {
+	data, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %T: %w", obj, err)
+	}
+	u := &unstructured.Unstructured{}
+	if err := json.Unmarshal(data, &u.Object); err != nil {
+		return nil, fmt.Errorf("unmarshal %T: %w", obj, err)
+	}
+	gvks, _, err := scheme.ObjectKinds(obj)
+	if err != nil {
+		return nil, fmt.Errorf("look up kind for %T: %w", obj, err)
+	}
+	u.SetGroupVersionKind(gvks[0])
+	return client.ApplyConfigurationFromUnstructured(u), nil
 }
 
 // templateObjects is the embedded catalog of administrator-approved templates.
@@ -464,12 +562,12 @@ func (r *EnvironmentReconciler) applyTemplate(ctx context.Context, nsName string
 func templateObjects(name, nsName string) ([]client.Object, error) {
 	switch name {
 	case "sample-app-v1":
-		labels := map[string]string{"app": "sample-app"}
+		labels := map[string]string{"app": sampleApp}
 		replicas := int32(1)
 		return []client.Object{
 			&appsv1.Deployment{
 				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-				ObjectMeta: metav1.ObjectMeta{Name: "sample-app", Namespace: nsName, Labels: labels},
+				ObjectMeta: metav1.ObjectMeta{Name: sampleApp, Namespace: nsName, Labels: labels},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: &replicas,
 					Selector: &metav1.LabelSelector{MatchLabels: labels},
@@ -485,7 +583,7 @@ func templateObjects(name, nsName string) ([]client.Object, error) {
 			},
 			&corev1.Service{
 				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
-				ObjectMeta: metav1.ObjectMeta{Name: "sample-app", Namespace: nsName},
+				ObjectMeta: metav1.ObjectMeta{Name: sampleApp, Namespace: nsName},
 				Spec: corev1.ServiceSpec{
 					Selector: labels,
 					Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80), Protocol: corev1.ProtocolTCP}},
