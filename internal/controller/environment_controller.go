@@ -91,6 +91,7 @@ func (r *EnvironmentReconciler) now() time.Time {
 
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments,verbs=get;list;watch;update;delete
 // +kubebuilder:rbac:groups=platform.sandbar.dev,resources=environments/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=platform.sandbar.dev,resources=auditrecords,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=resourcequotas,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=limitranges,verbs=get;list;watch;create
@@ -132,12 +133,12 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	want := NamespaceName(&env)
 	if got := env.Status.NamespaceName; got != "" && got != want {
-		return ctrl.Result{}, fmt.Errorf("status namespace %q does not match derived name %q", got, want)
+		return r.fail(ctx, &env, "NamespaceNameMismatch", fmt.Errorf("status namespace %q does not match derived name %q", got, want))
 	}
 	ns := &corev1.Namespace{}
 	exists, err := r.getNamespace(ctx, want, ns)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.fail(ctx, &env, "NamespaceReadFailed", err)
 	}
 	observed := planner.Observed{
 		NamespaceExists: exists,
@@ -148,32 +149,32 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		switch a.Type {
 		case planner.CreateNamespace:
 			if err := r.createNamespace(ctx, want, &env, a.Reason); err != nil {
-				return ctrl.Result{}, err
+				return r.fail(ctx, &env, "NamespaceCreateFailed", err)
 			}
 		case planner.Blocked:
 			// Never adopt or relabel an existing namespace.
-			return ctrl.Result{}, fmt.Errorf("namespace %s: %s", a.Target, a.Reason)
+			return r.fail(ctx, &env, "NamespaceBlocked", fmt.Errorf("namespace %s: %s", a.Target, a.Reason))
 		}
 	}
 
 	if err := r.ensureGuardrails(ctx, want); err != nil {
-		return ctrl.Result{}, err
+		return r.fail(ctx, &env, "GuardrailsFailed", err)
 	}
 	advanceTo(&env, platformv1alpha1.PhaseProvisioning)
 	log.V(1).Info("namespace provisioned", "namespace", want)
 
 	driftChecked, drifted, driftDetail, err := r.reconcileWorkload(ctx, want, &env)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.fail(ctx, &env, "WorkloadFailed", err)
 	}
 	isoDone, isoOK, isoMsg, err := r.reconcileIsolation(ctx, &env)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.fail(ctx, &env, "IsolationCheckFailed", err)
 	}
 
 	expired, err := r.reconcileExpiry(ctx, &env)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.fail(ctx, &env, "ExpiryFailed", err)
 	}
 	if expired {
 		return ctrl.Result{}, nil
@@ -186,6 +187,24 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 	}
 	return ctrl.Result{RequeueAfter: r.nextRequeue(&env)}, nil
+}
+
+// fail makes a reconcile error visible on the object: it records the reason in
+// a Degraded condition, moves the phase to Failed, and still returns the error
+// so controller-runtime requeues with backoff.
+func (r *EnvironmentReconciler) fail(ctx context.Context, env *platformv1alpha1.Environment, reason string, cause error) (ctrl.Result, error) {
+	advanceTo(env, platformv1alpha1.PhaseFailed)
+	meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+		Type:               "Degraded",
+		Status:             metav1.ConditionTrue,
+		Reason:             reason,
+		Message:            cause.Error(),
+		ObservedGeneration: env.Generation,
+	})
+	if err := r.Status().Update(ctx, env); err != nil {
+		return ctrl.Result{}, fmt.Errorf("%v (and update status: %w)", cause, err)
+	}
+	return ctrl.Result{}, cause
 }
 
 // statusUpdate carries the per-reconcile observations that go into status conditions.
@@ -390,20 +409,25 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 		return ctrl.Result{}, nil
 	}
 
-	// Derive the name instead of trusting status: the namespace is created
-	// before status is written, so status may still be empty on deletion.
 	name := NamespaceName(env)
 	ns := &corev1.Namespace{}
 	exists, err := r.getNamespace(ctx, name, ns)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.cleanupFailure(ctx, env, err)
 	}
 	observed := planner.Observed{
 		NamespaceExists: exists,
 		Managed:         ns.Labels[MarkerManaged] == MarkerManagedValue,
 		EnvironmentUID:  ns.Labels[MarkerEnvironmentUID],
 	}
+	actions := []string{}
+	// The namespace was already confirmed absent on a retried cleanup; record
+	// that the confirmation happened so the audit trail is complete.
+	if len(planner.Plan(planner.Desired{Namespace: name, UID: string(env.UID), Deleting: true}, observed)) == 0 {
+		actions = append(actions, fmt.Sprintf("NamespaceAbsent %s: namespace is already gone", name))
+	}
 	for _, a := range planner.Plan(planner.Desired{Namespace: name, UID: string(env.UID), Deleting: true}, observed) {
+		actions = append(actions, fmt.Sprintf("%s %s: %s", a.Type, a.Target, a.Reason))
 		switch a.Type {
 		case planner.DeleteNamespace:
 			// Deletion is starting: make the phase honest.
@@ -416,7 +440,7 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 			if ns.DeletionTimestamp.IsZero() {
 				uid := ns.UID
 				if err := r.Delete(ctx, ns, client.Preconditions{UID: &uid}); err != nil {
-					return ctrl.Result{}, fmt.Errorf("delete namespace %s: %w", name, err)
+					return r.cleanupFailure(ctx, env, fmt.Errorf("delete namespace %s: %w", name, err))
 				}
 				log.Info("deleting namespace", "namespace", name, "reason", a.Reason)
 				return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
@@ -438,8 +462,14 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 			// Wait until the namespace is actually gone before releasing the finalizer.
 			return ctrl.Result{RequeueAfter: requeueWhileDeleting}, nil
 		case planner.Blocked:
-			return ctrl.Result{}, fmt.Errorf("refusing to delete namespace %s: %s", a.Target, a.Reason)
+			return r.cleanupFailure(ctx, env, fmt.Errorf("refusing to delete namespace %s: %s", a.Target, a.Reason))
 		}
+	}
+
+	// The owned namespace is confirmed absent. Write the terminal audit
+	// record before releasing the finalizer: the record outlives the Environment.
+	if err := r.writeAudit(ctx, env, name, actions, nil); err != nil {
+		return ctrl.Result{}, fmt.Errorf("write audit: %w", err)
 	}
 
 	controllerutil.RemoveFinalizer(env, CleanupFinalizer)
@@ -447,6 +477,21 @@ func (r *EnvironmentReconciler) cleanup(ctx context.Context, env *platformv1alph
 		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 	}
 	return ctrl.Result{}, nil
+}
+
+// cleanupFailure surfaces why cleanup stopped without releasing the finalizer.
+func (r *EnvironmentReconciler) cleanupFailure(ctx context.Context, env *platformv1alpha1.Environment, cause error) (ctrl.Result, error) {
+	meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+		Type:               "Degraded",
+		Status:             metav1.ConditionTrue,
+		Reason:             "CleanupBlocked",
+		Message:            cause.Error(),
+		ObservedGeneration: env.Generation,
+	})
+	if err := r.Status().Update(ctx, env); err != nil {
+		return ctrl.Result{}, fmt.Errorf("%v (and update status: %w)", cause, err)
+	}
+	return ctrl.Result{}, cause
 }
 
 // ensureGuardrails creates the protective objects inside the environment
