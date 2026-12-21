@@ -1,0 +1,276 @@
+// kubectl-sandbar: inspect Sandbar environments from the command line.
+// Read-only except `plan -f`, which uses a server-side dry-run create.
+// (Phase 12 part 1: live Environments only; audit-record commands come later.)
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"text/tabwriter"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
+
+	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
+	"github.com/hhhardik07/Sandbar/internal/controller"
+	"github.com/hhhardik07/Sandbar/internal/planner"
+)
+
+// Ownership markers and the grace period are unexported in the controller
+// package; the CLI reads the same values.
+const (
+	markerManaged        = "platform.sandbar.dev/managed"
+	markerEnvironmentUID = "platform.sandbar.dev/environment-uid"
+	gracePeriod          = 2 * time.Minute
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := run(ctx, os.Args[1:], nil); err != nil {
+		fmt.Fprintln(os.Stderr, "kubectl-sandbar:", err)
+		os.Exit(1)
+	}
+}
+
+// run executes one subcommand. A nil c builds a real cluster client.
+func run(ctx context.Context, args []string, c client.Client) error {
+	if c == nil {
+		var err error
+		c, err = newClient()
+		if err != nil {
+			return err
+		}
+	}
+	if len(args) == 0 {
+		return fmt.Errorf("usage: kubectl sandbar <plan|cleanup plan|explain|status> ...")
+	}
+	switch args[0] {
+	case "plan":
+		fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+		file := fs.String("f", "", "Environment manifest to plan and dry-run")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *file != "" {
+			return planFile(ctx, c, *file)
+		}
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: kubectl sandbar plan <name> | plan -f <env.yaml>")
+		}
+		return planEnv(ctx, c, fs.Arg(0))
+	case "cleanup":
+		if len(args) < 3 || args[1] != "plan" {
+			return fmt.Errorf("usage: kubectl sandbar cleanup plan <name>")
+		}
+		return cleanupPlan(ctx, c, args[2])
+	case "explain":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: kubectl sandbar explain <name>")
+		}
+		return explain(ctx, c, args[1])
+	case "status":
+		name := ""
+		if len(args) > 2 {
+			return fmt.Errorf("usage: kubectl sandbar status [name]")
+		}
+		if len(args) == 2 {
+			name = args[1]
+		}
+		return status(ctx, c, name)
+	default:
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func newClient() (client.Client, error) {
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load kubeconfig: %w", err)
+	}
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	if err := platformv1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, fmt.Errorf("build client: %w", err)
+	}
+	return c, nil
+}
+
+func observe(ctx context.Context, c client.Client, name string) (planner.Observed, *corev1.Namespace, error) {
+	ns := &corev1.Namespace{}
+	var obs planner.Observed
+	err := c.Get(ctx, client.ObjectKey{Name: name}, ns)
+	if err == nil {
+		obs.NamespaceExists = true
+		obs.Managed = ns.Labels[markerManaged] == "true"
+		obs.EnvironmentUID = ns.Labels[markerEnvironmentUID]
+	} else if client.IgnoreNotFound(err) != nil {
+		return obs, nil, fmt.Errorf("get namespace %s: %w", name, err)
+	}
+	return obs, ns, nil
+}
+
+func planEnv(ctx context.Context, c client.Client, name string) error {
+	var env platformv1alpha1.Environment
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, &env); err != nil {
+		return err
+	}
+	nsName := controller.NamespaceName(&env)
+	obs, _, err := observe(ctx, c, nsName)
+	if err != nil {
+		return err
+	}
+	deleting := env.DeletionTimestamp != nil ||
+		env.Status.Phase == platformv1alpha1.PhaseExpiring ||
+		env.Status.Phase == platformv1alpha1.PhaseCleaning
+	actions := planner.Plan(planner.Desired{Namespace: nsName, UID: string(env.UID), Deleting: deleting}, obs)
+	fmt.Printf("Environment %s (phase %s, namespace %s)\n", env.Name, env.Status.Phase, nsName)
+	if len(actions) == 0 {
+		fmt.Println("no actions: namespace matches the desired state")
+		return nil
+	}
+	printActions(actions)
+	return nil
+}
+
+func planFile(ctx context.Context, c client.Client, path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var env platformv1alpha1.Environment
+	if err := yaml.Unmarshal(data, &env); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	// The namespace name is derived from the UID, which the API server assigns
+	// at creation; the local plan cannot know it yet.
+	actions := planner.Plan(planner.Desired{Namespace: "(derived from UID at admission)"}, planner.Observed{})
+	fmt.Println("LOCAL PLAN")
+	printActions(actions)
+
+	fmt.Println("ADMISSION DRY-RUN")
+	dry := env.DeepCopy()
+	dry.ResourceVersion = ""
+	dry.UID = ""
+	if err := c.Create(ctx, dry, client.DryRunAll); err != nil {
+		fmt.Printf("  denied by the API server: %v\n", err)
+		return nil
+	}
+	fmt.Println("  accepted by the API server (server-side dry run, nothing stored)")
+	return nil
+}
+
+func cleanupPlan(ctx context.Context, c client.Client, name string) error {
+	var env platformv1alpha1.Environment
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, &env); err != nil {
+		return err
+	}
+	nsName := controller.NamespaceName(&env)
+	obs, ns, err := observe(ctx, c, nsName)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Environment %s (phase %s)\n", env.Name, env.Status.Phase)
+	fmt.Printf("namespace: %s\n", nsName)
+	if obs.NamespaceExists {
+		fmt.Printf("ownership: managed=%q environment-uid=%q\n", ns.Labels[markerManaged], ns.Labels[markerEnvironmentUID])
+	} else {
+		fmt.Println("ownership: namespace does not exist")
+	}
+	if env.Status.ExpiresAt != nil {
+		exp := env.Status.ExpiresAt.Time
+		state := "not expired"
+		if now := time.Now(); now.After(exp.Add(gracePeriod)) {
+			state = "grace period passed; deletion allowed"
+		} else if now.After(exp) {
+			state = fmt.Sprintf("in grace period (%s left)", exp.Add(gracePeriod).Sub(now).Round(time.Second))
+		}
+		fmt.Printf("expires: %s (%s)\n", exp.Format(time.RFC3339), state)
+	}
+	actions := planner.Plan(planner.Desired{Namespace: nsName, UID: string(env.UID), Deleting: true}, obs)
+	fmt.Println("CLEANUP PLAN (nothing is deleted by this command)")
+	if len(actions) == 0 {
+		fmt.Println("  nothing to do: no owned namespace exists")
+		return nil
+	}
+	printActions(actions)
+	return nil
+}
+
+func explain(ctx context.Context, c client.Client, name string) error {
+	var env platformv1alpha1.Environment
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, &env); err != nil {
+		return err
+	}
+	fmt.Printf("Environment  %s\n", env.Name)
+	fmt.Printf("UID          %s\n", env.UID)
+	fmt.Printf("template     %s\n", env.Spec.Template)
+	fmt.Printf("owner        %s\n", env.Spec.Owner)
+	fmt.Printf("ttl          %s\n", env.Spec.TTL.Duration)
+	fmt.Printf("phase        %s\n", env.Status.Phase)
+	fmt.Printf("namespace    %s\n", env.Status.NamespaceName)
+	if env.Status.ExpiresAt != nil {
+		fmt.Printf("expiresAt    %s\n", env.Status.ExpiresAt.Time.Format(time.RFC3339))
+	}
+	fmt.Println("conditions:")
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	for _, cond := range env.Status.Conditions {
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", cond.Type, cond.Status, cond.Reason,
+			cond.LastTransitionTime.Time.Format(time.RFC3339), cond.Message)
+	}
+	return tw.Flush()
+}
+
+func status(ctx context.Context, c client.Client, name string) error {
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tPHASE\tNAMESPACE\tTTL\tEXPIRES")
+	if name != "" {
+		var env platformv1alpha1.Environment
+		if err := c.Get(ctx, client.ObjectKey{Name: name}, &env); err != nil {
+			return err
+		}
+		if err := printStatusRow(tw, &env); err != nil {
+			return err
+		}
+		return tw.Flush()
+	}
+	var list platformv1alpha1.EnvironmentList
+	if err := c.List(ctx, &list); err != nil {
+		return err
+	}
+	for i := range list.Items {
+		if err := printStatusRow(tw, &list.Items[i]); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
+func printStatusRow(tw *tabwriter.Writer, env *platformv1alpha1.Environment) error {
+	expires := "-"
+	if env.Status.ExpiresAt != nil {
+		expires = env.Status.ExpiresAt.Time.Format(time.RFC3339)
+	}
+	_, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", env.Name, env.Status.Phase, env.Status.NamespaceName, env.Spec.TTL.Duration, expires)
+	return err
+}
+
+func printActions(actions []planner.Action) {
+	for _, a := range actions {
+		fmt.Printf("  %-16s %s  (%s)\n", a.Type, a.Target, a.Reason)
+	}
+}
