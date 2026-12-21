@@ -80,13 +80,8 @@ rules:
   - delete
   - get
   - list
-  - watch
-- apiGroups:
-  - platform.sandbar.dev
-  resources:
-  - environments/finalizers
-  verbs:
   - update
+  - watch
 - apiGroups:
   - platform.sandbar.dev
   resources:
@@ -97,9 +92,16 @@ rules:
   - update
 - apiGroups:
   - rbac.authorization.k8s.io
+  resourceNames:
+  - sandbar-template-applier
+  resources:
+  - clusterroles
+  verbs:
+  - bind
+- apiGroups:
+  - rbac.authorization.k8s.io
   resources:
   - rolebindings
-  - roles
   verbs:
   - create
   - get
