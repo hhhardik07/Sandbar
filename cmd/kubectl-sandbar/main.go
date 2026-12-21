@@ -211,28 +211,89 @@ func cleanupPlan(ctx context.Context, c client.Client, name string) error {
 
 func explain(ctx context.Context, c client.Client, name string) error {
 	var env platformv1alpha1.Environment
-	if err := c.Get(ctx, client.ObjectKey{Name: name}, &env); err != nil {
-		return err
-	}
-	fmt.Printf("Environment  %s\n", env.Name)
-	fmt.Printf("UID          %s\n", env.UID)
-	fmt.Printf("template     %s\n", env.Spec.Template)
-	fmt.Printf("owner        %s\n", env.Spec.Owner)
-	fmt.Printf("ttl          %s\n", env.Spec.TTL.Duration)
-	fmt.Printf("phase        %s\n", env.Status.Phase)
-	fmt.Printf("namespace    %s\n", env.Status.NamespaceName)
-	if env.Status.ExpiresAt != nil {
-		fmt.Printf("expiresAt    %s\n", env.Status.ExpiresAt.Format(time.RFC3339))
-	}
-	fmt.Println("conditions:")
-	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	for _, cond := range env.Status.Conditions {
-		if _, err := fmt.Fprintf(tw, "  %s	%s	%s	%s	%s\n", cond.Type, cond.Status, cond.Reason,
-			cond.LastTransitionTime.Format(time.RFC3339), cond.Message); err != nil {
+	err := c.Get(ctx, client.ObjectKey{Name: name}, &env)
+	if err == nil {
+		fmt.Printf("Environment  %s\n", env.Name)
+		fmt.Printf("UID          %s\n", env.UID)
+		fmt.Printf("template     %s\n", env.Spec.Template)
+		fmt.Printf("owner        %s\n", env.Spec.Owner)
+		fmt.Printf("ttl          %s\n", env.Spec.TTL.Duration)
+		fmt.Printf("phase        %s\n", env.Status.Phase)
+		fmt.Printf("namespace    %s\n", env.Status.NamespaceName)
+		if env.Status.ExpiresAt != nil {
+			fmt.Printf("expiresAt    %s\n", env.Status.ExpiresAt.Format(time.RFC3339))
+		}
+		fmt.Println("conditions:")
+		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		for _, cond := range env.Status.Conditions {
+			if _, err := fmt.Fprintf(tw, "  %s	%s	%s	%s	%s\n", cond.Type, cond.Status, cond.Reason,
+				cond.LastTransitionTime.Format(time.RFC3339), cond.Message); err != nil {
+				return err
+			}
+		}
+		if err := tw.Flush(); err != nil {
 			return err
 		}
+	} else if client.IgnoreNotFound(err) != nil {
+		return err
+	} else {
+		fmt.Printf("Environment  %s (deleted; showing retained audit record)\n", name)
 	}
-	return tw.Flush()
+
+	// Choose the newest retained record by namespace-independent name scan.
+	rec, err := latestAudit(ctx, c, name)
+	if err != nil {
+		return err
+	}
+	if rec == nil {
+		if env.DeletionTimestamp != nil || env.Name == "" {
+			fmt.Println("no retained audit record yet (cleanup has not completed)")
+		}
+		return nil
+	}
+	printAudit(rec)
+	return nil
+}
+
+func latestAudit(ctx context.Context, c client.Client, envName string) (*platformv1alpha1.AuditRecord, error) {
+	var list platformv1alpha1.AuditRecordList
+	if err := c.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	var latest *platformv1alpha1.AuditRecord
+	for i := range list.Items {
+		if list.Items[i].Spec.EnvironmentName != envName {
+			continue
+		}
+		if latest == nil || list.Items[i].Spec.RecordedAt.After(latest.Spec.RecordedAt.Time) {
+			latest = &list.Items[i]
+		}
+	}
+	return latest, nil
+}
+
+func printAudit(rec *platformv1alpha1.AuditRecord) {
+	fmt.Println("AUDIT RECORD")
+	fmt.Printf("  name          %s\n", rec.Name)
+	fmt.Printf("  environment   %s (uid %s)\n", rec.Spec.EnvironmentName, rec.Spec.EnvironmentUID)
+	fmt.Printf("  owner         %s\n", rec.Spec.Owner)
+	fmt.Printf("  template      %s\n", rec.Spec.Template)
+	fmt.Printf("  cleanupReason %s\n", rec.Spec.CleanupReason)
+	fmt.Printf("  namespace     %s\n", rec.Spec.NamespaceName)
+	fmt.Printf("  outcome       %s\n", rec.Spec.Outcome)
+	fmt.Printf("  recordedAt    %s\n", rec.Spec.RecordedAt.Format(time.RFC3339))
+	if len(rec.Spec.Actions) > 0 {
+		fmt.Println("  actions:")
+		for _, a := range rec.Spec.Actions {
+			fmt.Printf("    - %s\n", a)
+		}
+	}
+	if len(rec.Spec.Errors) > 0 {
+		fmt.Println("  errors:")
+		for _, e := range rec.Spec.Errors {
+			fmt.Printf("    - %s\n", e)
+		}
+	}
 }
 
 func status(ctx context.Context, c client.Client, name string) error {
