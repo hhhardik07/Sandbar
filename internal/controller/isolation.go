@@ -67,7 +67,7 @@ func (r *EnvironmentReconciler) verifyIsolation(ctx context.Context, env *platfo
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: nsName,
-				Labels:    map[string]string{markerEnvironmentUID: string(env.UID)},
+				Labels:    map[string]string{MarkerEnvironmentUID: string(env.UID)},
 			},
 			Spec: corev1.PodSpec{
 				RestartPolicy: corev1.RestartPolicyNever,
@@ -86,7 +86,7 @@ func (r *EnvironmentReconciler) verifyIsolation(ctx context.Context, env *platfo
 	if err != nil {
 		return false, false, "", fmt.Errorf("get probe: %w", err)
 	}
-	if probe.Labels[markerEnvironmentUID] != string(env.UID) {
+	if probe.Labels[MarkerEnvironmentUID] != string(env.UID) {
 		return false, false, "", fmt.Errorf("probe pod %s exists but is not owned by this Environment", name)
 	}
 
