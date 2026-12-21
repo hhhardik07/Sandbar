@@ -6,9 +6,10 @@ import (
 )
 
 func TestPlan(t *testing.T) {
-	d := Desired{Namespace: "kp-a-1", UID: "uid-1"}
-	deleting := Desired{Namespace: "kp-a-1", UID: "uid-1", Deleting: true}
-	owned := Observed{NamespaceExists: true, Managed: true, EnvironmentUID: "uid-1"}
+	const uid = "uid-1"
+	d := Desired{Namespace: "kp-a-1", UID: uid}
+	deleting := Desired{Namespace: "kp-a-1", UID: uid, Deleting: true}
+	owned := Observed{NamespaceExists: true, Managed: true, EnvironmentUID: uid}
 
 	tests := []struct {
 		name string
@@ -39,9 +40,10 @@ func TestPlan(t *testing.T) {
 }
 
 func FuzzPlan(f *testing.F) {
-	f.Add("kp-a-1", "uid-1", false, false, false, "")
-	f.Add("kp-a-1", "uid-1", true, true, true, "uid-1")
-	f.Add("kp-a-1", "uid-1", true, true, false, "other")
+	const uid = "uid-1"
+	f.Add("kp-a-1", uid, false, false, false, "")
+	f.Add("kp-a-1", uid, true, true, true, uid)
+	f.Add("kp-a-1", uid, true, true, false, "other")
 
 	f.Fuzz(func(t *testing.T, name, uid string, exists, managed, deleting bool, observedUID string) {
 		d := Desired{Namespace: name, UID: uid, Deleting: deleting}
