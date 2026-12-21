@@ -34,12 +34,18 @@ expect_allow() {
   fi
 }
 
-kubectl apply -f "$DIR/config/admission/namespace-marker-protection.yaml" -f "$DIR/config/admission/namespace-delete-guard.yaml" >/dev/null
-# Remember what existed before, so cleanup never removes a real installation.
+# Remember what existed before we touch anything, so cleanup never removes a
+# real installation (policies, the controller ServiceAccount or its namespace).
 preexisting=""
 for p in sandbar-protect-markers-create sandbar-protect-markers-update sandbar-namespace-delete-guard; do
   kubectl get validatingadmissionpolicy "$p" >/dev/null 2>&1 && preexisting="$preexisting $p"
 done
+had_system_ns=""
+kubectl get namespace sandbar-system >/dev/null 2>&1 && had_system_ns=1
+had_ctrl_sa=""
+kubectl -n sandbar-system get serviceaccount sandbar-controller-manager >/dev/null 2>&1 && had_ctrl_sa=1
+
+kubectl apply -f "$DIR/config/admission/namespace-marker-protection.yaml" -f "$DIR/config/admission/namespace-delete-guard.yaml" >/dev/null
 # Admission policy changes can take a moment to become effective.
 sleep 2
 kubectl delete namespace guard-unmarked guard-marked --ignore-not-found --wait=true >/dev/null 2>&1
@@ -76,7 +82,13 @@ echo "--- cleanup:"
 kubectl delete namespace guard-unmarked --ignore-not-found >/dev/null
 kubectl delete clusterrolebinding guard-test-controller guard-test-user --ignore-not-found >/dev/null
 kubectl delete clusterrole guard-test-controller guard-test-user --ignore-not-found >/dev/null
-kubectl -n sandbar-system delete sa sandbar-controller-manager guard-test-user --ignore-not-found >/dev/null
+kubectl -n sandbar-system delete sa guard-test-user --ignore-not-found >/dev/null
+if [ -z "$had_ctrl_sa" ]; then
+  kubectl -n sandbar-system delete sa sandbar-controller-manager --ignore-not-found >/dev/null
+fi
+if [ -z "$had_system_ns" ]; then
+  kubectl delete namespace sandbar-system --ignore-not-found >/dev/null 2>&1
+fi
 for p in sandbar-protect-markers-create sandbar-protect-markers-update sandbar-namespace-delete-guard; do
   case " $preexisting " in *" $p "*) continue ;; esac # it was there before us: keep it
   kubectl delete validatingadmissionpolicybinding "$p" --ignore-not-found >/dev/null
