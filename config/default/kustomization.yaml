@@ -18,7 +18,9 @@ resources:
 - ../crd
 - ../rbac
 - ../manager
-- ../admission
+# admission policies are applied separately (make deploy-admission): the
+# overlay's namePrefix would rename them, and their names are the API contract.
+#- ../admission
 # [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix including the one in
 # crd/kustomization.yaml
 #- ../webhook
