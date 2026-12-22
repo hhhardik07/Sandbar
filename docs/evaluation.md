@@ -17,7 +17,7 @@ reproduce it, and what has not been measured yet.
 | S8 | Controller crashes mid-provision | restart converges, same UID namespace reused, no leak | `test/crash/run.sh` S8a/S8b |
 | S9 | Ownership labels spoofed | admission denies add/change/remove | `verify.sh` + `over-permission.sh` |
 | S10 | Controller restarts mid-cleanup | cleanup resumes, one audit record | `test/crash/run.sh` S10a/S10b |
-| S11 | Accidental namespace patch grant | admission still denies marker forgery + security-label weakening | `test/admission-guards/over-permission.sh` |
+| S11 | Accidental namespace patch grant | admission still denies marker forgery, security-label weakening and selector-label changes | `test/admission-guards/over-permission.sh` |
 | S12 | Controller tries to patch unrelated namespace | RBAC denies in the intended role; admission blocks protected fields when over-granted | `over-permission.sh` |
 | S13 | Role review | no namespace patch/update/delete; `docs/architecture.md` matrix | `over-permission.sh` + `kubectl auth can-i` |
 

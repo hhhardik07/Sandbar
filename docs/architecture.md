@@ -76,7 +76,7 @@ backward or illegal moves.
 | `sandbar-protect-markers-create` | only the controller may set ownership labels on CREATE |
 | `sandbar-protect-markers-update` | ownership labels are immutable after CREATE (all identities, controller included) |
 | `sandbar-namespace-delete-guard` | the controller may DELETE a namespace only if it carries the markers |
-| `sandbar-protect-security-labels` | Pod Security labels on a managed namespace cannot be changed |
+| `sandbar-protect-security-labels` | Pod Security labels and NetworkPolicy namespaceSelector labels on a managed namespace cannot be changed |
 
 They are applied by `make deploy` via `config/admission` (separate from the
 default overlay: `namePrefix` would rename them and the names are the API
