@@ -88,6 +88,9 @@ expect_deny "controller weakens pod-security enforce label" \
   kubectl label namespace overperm-managed pod-security.kubernetes.io/enforce=privileged --overwrite --as="$CTRL"
 expect_deny "controller removes the pod-security audit label" \
   kubectl label namespace overperm-managed pod-security.kubernetes.io/audit- --as="$CTRL"
+# 6. Change a label that a NetworkPolicy namespaceSelector selects on -> denied.
+expect_deny "controller changes a NetworkPolicy selector label" \
+  kubectl label namespace overperm-managed metrics=enabled --as="$CTRL"
 # 6. Patch an unrelated namespace with an ordinary metadata label -> allowed
 #    (RBAC granted it and admission protects only ownership/security fields;
 #    this is the honest bound of the guard).
