@@ -1,0 +1,61 @@
+name: Security
+
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  security:
+    permissions:
+      contents: read
+    name: Admission guards, over-permission, crash-point
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install kind
+        run: |
+          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Create a Calico Kind cluster
+        run: make setup-test-e2e
+
+      - name: Install the product (CRDs, RBAC, manager, admission)
+        run: |
+          make docker-build IMG=example.com/sandbar:v0.0.1
+          kind load docker-image example.com/sandbar:v0.0.1 --name sandbar-test-e2e
+          make deploy IMG=example.com/sandbar:v0.0.1
+          kubectl -n sandbar-system rollout status deploy/sandbar-controller-manager --timeout=3m
+
+      - name: Admission guard matrix (verify.sh)
+        run: ./test/admission-guards/verify.sh
+
+      - name: Over-permission experiment (S11/S12/S13)
+        run: ./test/admission-guards/over-permission.sh
+
+      - name: Crash-point injection (S8/S10)
+        run: |
+          # stop the in-cluster manager: the crash script runs the binary itself.
+          kubectl -n sandbar-system scale deploy/sandbar-controller-manager --replicas=0
+          sleep 2
+          ./test/crash/run.sh
+
+      - name: On failure, collect cluster diagnostics
+        if: failure()
+        run: |
+          kubectl -n sandbar-system get pods -o wide || true
+          kubectl -n sandbar-system logs deploy/sandbar-controller-manager || true
+          kubectl get environments,auditrecords.platform.sandbar.dev || true
+          kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding || true
