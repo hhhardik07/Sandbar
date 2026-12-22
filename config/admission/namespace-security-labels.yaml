@@ -3,6 +3,10 @@
 # silently relax the workload policy the environment was promised, so the API
 # server rejects the change even for the controller identity - RBAC may let an
 # identity patch a namespace, admission still refuses unprotected fields.
+#
+# Labels that NetworkPolicy namespaceSelectors select on are protected the
+# same way: a namespace must not be able to acquire (or lose) a label that
+# opts it in/out of another policy's traffic rule.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -18,17 +22,24 @@ spec:
   variables:
     - name: psa
       expression: "['pod-security.kubernetes.io/enforce', 'pod-security.kubernetes.io/audit', 'pod-security.kubernetes.io/warn']"
+    - name: selectors
+      expression: "['metrics']"
     - name: managed
       expression: >-
         has(oldObject.metadata.labels) &&
         'platform.sandbar.dev/managed' in oldObject.metadata.labels &&
         oldObject.metadata.labels['platform.sandbar.dev/managed'] == 'true'
   validations:
-    - expression: >
+    - expression: >-
         !variables.managed || variables.psa.all(k,
           (has(object.metadata.labels) && k in object.metadata.labels ? object.metadata.labels[k] : '') ==
           (has(oldObject.metadata.labels) && k in oldObject.metadata.labels ? oldObject.metadata.labels[k] : ''))
       message: "Pod Security labels on a Sandbar-managed namespace cannot be changed"
+    - expression: >-
+        !variables.managed || variables.selectors.all(k,
+          (has(object.metadata.labels) && k in object.metadata.labels ? object.metadata.labels[k] : '') ==
+          (has(oldObject.metadata.labels) && k in oldObject.metadata.labels ? oldObject.metadata.labels[k] : ''))
+      message: "labels selected by NetworkPolicy namespaceSelectors cannot be changed on a managed namespace"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
