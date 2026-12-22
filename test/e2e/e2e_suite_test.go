@@ -20,100 +20,105 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"fmt"
-	"os"
 	"os/exec"
+	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
+	platformv1alpha1 "github.com/hhhardik07/Sandbar/api/v1alpha1"
 	"github.com/hhhardik07/Sandbar/test/utils"
 )
 
-var (
-	// managerImage is the manager image to be built and loaded for testing.
-	managerImage = "example.com/sandbar:v0.0.1"
-	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
-	shouldCleanupCertManager = false
+// The suite runs against the Kind cluster named by KIND_CLUSTER (default
+// sandbar-test-e2e), created by `make setup-test-e2e` from hack/kind-config.yaml
+// with Calico as the NetworkPolicy-enforcing CNI. It never mocks: it talks to
+// the real API server with the controller deployed by `make deploy`.
+
+const (
+	managerNamespace = "sandbar-system"
+	managerImage     = "example.com/sandbar:v0.0.1"
 )
 
-// TestE2E runs the e2e test suite to validate the solution in an isolated environment.
-// The default setup requires Kind and CertManager.
-//
-// To enable kubectl kuberc (use custom kubectl configurations), set: KUBECTL_KUBERC=true
-// By default, kuberc is disabled to ensure consistent test behavior across different environments.
-// To skip CertManager installation, set: CERT_MANAGER_INSTALL_SKIP=true
+var (
+	ctx    context.Context
+	cancel context.CancelFunc
+	k8s    client.Client
+)
+
+// TestE2E runs the e2e test suite.
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
-	_, _ = fmt.Fprintf(GinkgoWriter, "Starting sandbar e2e test suite\n")
-	RunSpecs(t, "e2e suite")
+	RunSpecs(t, "Sandbar e2e suite")
 }
 
 var _ = BeforeSuite(func() {
+	ctx, cancel = context.WithCancel(context.Background())
+
 	By("building the manager image")
 	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
 	_, err := utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
 
-	// TODO(user): If you want to change the e2e test vendor from Kind,
-	// ensure the image is built and available, then remove the following block.
-	By("loading the manager image on Kind")
-	err = utils.LoadImageToKindClusterWithName(managerImage)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+	By("loading the manager image into the Kind cluster")
+	ExpectWithOffset(1, utils.LoadImageToKindClusterWithName(managerImage)).To(Succeed())
 
-	configureKubectlKubeRC()
-	setupCertManager()
+	cfg, err := config.GetConfig()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "load kubeconfig")
+	s := runtime.NewScheme()
+	ExpectWithOffset(1, clientgoscheme.AddToScheme(s)).To(Succeed())
+	ExpectWithOffset(1, platformv1alpha1.AddToScheme(s)).To(Succeed())
+	k8s, err = client.New(cfg, client.Options{Scheme: s})
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "build client")
+
+	By("installing the product with make deploy (CRDs, RBAC, manager, admission)")
+	cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
+	_, err = utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to deploy the product")
+
+	waitControllerReady()
+	owner = currentUsername()
+	ExpectWithOffset(1, owner).NotTo(BeEmpty(), "could not determine the authenticated caller")
 })
 
 var _ = AfterSuite(func() {
-	teardownCertManager()
+	By("undeploying the product")
+	cmd := exec.Command("make", "undeploy")
+	_, _ = utils.Run(cmd)
+	// make deploy rewrites the tracked manager image through kustomize edit;
+	// restore it so a local run leaves the work tree clean.
+	cmd = exec.Command("git", "checkout", "--", "config/manager/kustomization.yaml")
+	_, _ = utils.Run(cmd)
+	cancel()
 })
 
-// Disable kubectl kuberc by default for test isolation.
-// This prevents local kubectl configurations from affecting test behavior.
-// To enable kuberc, set: KUBECTL_KUBERC=true
-func configureKubectlKubeRC() {
-	if os.Getenv("KUBECTL_KUBERC") != "true" {
-		By("disabling kubectl kuberc for test isolation")
-		err := os.Setenv("KUBECTL_KUBERC", "false")
-		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to disable kubectl kuberc")
-		_, _ = fmt.Fprintf(GinkgoWriter,
-			"kubectl kuberc disabled for consistent test behavior (override with KUBECTL_KUBERC=true)\n")
-	} else {
-		_, _ = fmt.Fprintf(GinkgoWriter, "kubectl kuberc enabled (KUBECTL_KUBERC=true)\n")
-	}
+func waitControllerReady() {
+	Eventually(func(g Gomega) {
+		cmd := exec.Command("kubectl", "get", "pod", "-l", "control-plane=controller-manager",
+			"-n", managerNamespace, "-o", "go-template={{range .items}}{{if not .metadata.deletionTimestamp}}{{.status.phase}} {{end}}{{end}}")
+		out, err := utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(strings.TrimSpace(out)).To(Equal("Running"))
+	}, 3*time.Minute, 2*time.Second).Should(Succeed())
+	// Give the controller a moment to become leader and start reconciling.
+	time.Sleep(5 * time.Second)
 }
 
-// setupCertManager installs CertManager if needed for webhook tests.
-// Skips installation if CERT_MANAGER_INSTALL_SKIP=true or if already present.
-func setupCertManager() {
-	if os.Getenv("CERT_MANAGER_INSTALL_SKIP") == "true" {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping CertManager installation (CERT_MANAGER_INSTALL_SKIP=true)\n")
-		return
+// currentUsername returns the authenticated caller's username from the
+// kubeconfig this suite runs with.
+func currentUsername() string {
+	cmd := exec.Command("kubectl", "auth", "whoami", "-o", "jsonpath={.status.userInfo.username}")
+	out, err := utils.Run(cmd)
+	if err != nil {
+		return ""
 	}
-
-	By("checking if CertManager is already installed")
-	if utils.IsCertManagerCRDsInstalled() {
-		_, _ = fmt.Fprintf(GinkgoWriter, "CertManager is already installed. Skipping installation.\n")
-		return
-	}
-
-	// Mark for cleanup before installation to handle interruptions and partial installs.
-	shouldCleanupCertManager = true
-
-	By("installing CertManager")
-	Expect(utils.InstallCertManager()).To(Succeed(), "Failed to install CertManager")
-}
-
-// teardownCertManager uninstalls CertManager if it was installed by setupCertManager.
-// This ensures we only remove what we installed.
-func teardownCertManager() {
-	if !shouldCleanupCertManager {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping CertManager cleanup (not installed by this suite)\n")
-		return
-	}
-
-	By("uninstalling CertManager")
-	utils.UninstallCertManager()
+	return strings.TrimSpace(out)
 }
