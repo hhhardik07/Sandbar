@@ -8,3 +8,4 @@ resources:
 - environment-delete-policy.yaml
 - namespace-marker-protection.yaml
 - namespace-delete-guard.yaml
+- namespace-security-labels.yaml
