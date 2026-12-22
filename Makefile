@@ -71,6 +71,21 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= sandbar-test-e2e
 
+.PHONY: kind-up
+kind-up: ## Create the local dev Kind cluster (pinned k8s, Calico) if needed.
+	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
+	@case "$$($(KIND) get clusters)" in \
+		*sandbar*) echo "Kind cluster 'sandbar' already exists." ;; \
+		*) echo "Creating Kind cluster 'sandbar'..."; \
+			$(KIND) create cluster --name sandbar --config hack/kind-config.yaml ;; \
+	esac
+	@echo "Installing Calico (NetworkPolicy-enforcing CNI)..."
+	@$(KUBECTL) apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml >/dev/null
+	@$(KUBECTL) -n kube-system rollout status ds/calico-node --timeout=5m >/dev/null
+	@$(KUBECTL) -n kube-system rollout status deploy/calico-kube-controllers --timeout=5m >/dev/null
+	@$(KUBECTL) wait --for=condition=Ready nodes --all --timeout=5m >/dev/null
+	@echo "Kind cluster 'sandbar' is ready."
+
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 	@command -v $(KIND) >/dev/null 2>&1 || { \
