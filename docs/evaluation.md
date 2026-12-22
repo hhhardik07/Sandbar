@@ -44,3 +44,42 @@ reproduce it, and what has not been measured yet.
   need a Kind cluster with the product RBAC + admission applied; the GitHub
   workflows run `make test` and the kubebuilder e2e, not these scripts.
 - **Recording** of an end-to-end demonstration (video) is not done.
+
+## Definition of Done — evidence map
+
+| Plan DoD item | Evidence |
+|---|---|
+| User can create an Environment CR | envtest: `accepts a valid environment`; live Kind |
+| Owner identity checked against caller | VAP `sandbar-environment-owner`; envtest `denies an Environment whose owner is not the caller` |
+| Owner cannot be changed | CRD CEL; envtest `rejects changing the owner` |
+| Namespace created with protected markers | `createNamespace`; envtest `creates exactly one marked namespace`; live |
+| Refuses to adopt an existing namespace | planner `Blocked`; envtest `refuses to adopt an existing unmarked namespace` |
+| Quotas, limits, PSA labels, NetworkPolicy, SA, RBAC applied | envtest guardrail assertions; live Kind |
+| Only approved, versioned templates deploy | embedded catalog switch; envtest `rejects a template that is not in the approved catalog` |
+| Template execution cannot use controller privileges | applied via impersonation as `system:serviceaccount:<ns>:app`; envtest + live |
+| Readiness checks gate Ready | envtest `advances to Verifying only when the workload is available`; probe isolation |
+| Isolation tested positive+negative controls | probe script + `parseIsolationLogs` tests; live `Isolated=True` |
+| Admission denies unowned namespace deletion | VAP `sandbar-namespace-delete-guard`; `verify.sh` 6/6 |
+| Ordinary identities cannot spoof markers | VAP marker policies; `verify.sh` + `over-permission.sh` |
+| RBAC documented as a permission matrix | `docs/architecture.md` |
+| No unjustified Namespace patch/update/delete | `kubectl auth can-i` checks; `over-permission.sh` |
+| Admission blocks marker changes under over-permission | `over-permission.sh` 14/14 |
+| PSA labels and namespace-selector labels protected | VAP `sandbar-protect-security-labels`; `over-permission.sh` |
+| Controller cannot modify admission policies/bindings | RBAC; `over-permission.sh` |
+| TTL enters visible grace period | `reconcileExpiry`; envtest `enters Expiring at the TTL ...` |
+| Cleanup verifies ownership before deletion | `cleanup` checks markers + UID precondition; envtest `refuses to delete ... tampered` |
+| Finalizer remains until namespace cleanup completes | `cleanup` removes finalizer only after namespace absent; envtest + crash S10 |
+| AuditRecord survives Environment deletion | envtest `retains an AuditRecord ...`; live |
+| Audit content immutable | CRD CEL `self == oldSelf`; envtest update rejected; live patch rejected |
+| Controller restarts safe | `test/crash/run.sh` 19/19 |
+| Drift detect-only and respects ownership | `detectDrift` + tests; HPA-aware |
+| `plan`, `explain`, `cleanup plan` usable | CLI tests + live |
+| Baseline and limitations documented | `docs/baseline-comparison.md`, README limitations |
+
+## Template-catalog note
+
+The template catalog is compiled into the controller (`templateObjects`): only
+`sample-app-v1` exists, and it emits a Deployment and a Service — there is no
+input path for arbitrary kinds, RBAC objects or privileged Pod specs, and an
+unknown template name is rejected. A future ConfigMap-backed catalog would
+need an explicit kind allowlist validator and negative tests.
