@@ -39,17 +39,17 @@ spec:
         operations: ["UPDATE"]
         resources: ["namespaces"]
   variables:
-    - name: caller
-      expression: request.userInfo.username
     - name: markers
       expression: "['platform.sandbar.dev/managed', 'platform.sandbar.dev/environment-uid']"
   validations:
+    # Immutable for every identity, the controller included: ownership is
+    # proven by what was set at creation, so a buggy controller with patch
+    # cannot forge or rewrite ownership later.
     - expression: >
-        variables.caller == 'system:serviceaccount:sandbar-system:sandbar-controller-manager' ||
         variables.markers.all(k,
           (has(object.metadata.labels) && k in object.metadata.labels ? object.metadata.labels[k] : '') ==
           (has(oldObject.metadata.labels) && k in oldObject.metadata.labels ? oldObject.metadata.labels[k] : ''))
-      message: "protected ownership markers can only be changed by the Sandbar controller"
+      message: "protected ownership markers cannot be changed after creation"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
