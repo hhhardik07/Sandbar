@@ -82,8 +82,14 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
 		*) \
 			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
+			$(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind-config.yaml ;; \
 	esac
+	@echo "Installing Calico (NetworkPolicy-enforcing CNI)..."
+	@$(KUBECTL) apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml >/dev/null
+	@$(KUBECTL) -n kube-system rollout status ds/calico-node --timeout=5m >/dev/null
+	@$(KUBECTL) -n kube-system rollout status deploy/calico-kube-controllers --timeout=5m >/dev/null
+	@$(KUBECTL) wait --for=condition=Ready nodes --all --timeout=5m >/dev/null
+	@echo "Kind cluster '$(KIND_CLUSTER)' is ready with Calico."
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
