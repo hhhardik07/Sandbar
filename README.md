@@ -29,12 +29,12 @@ Requires: Kubernetes with a **NetworkPolicy-enforcing CNI** (Calico in the dev
 setup; kindnet will not enforce), and a container image built from this repo.
 
 ```bash
-# build the image and push it somewhere the cluster can pull from
-make docker-build IMG=your-registry/sandbar:0.1.0
-make docker-push  IMG=your-registry/sandbar:0.1.0
+# build the image (push it to a registry the cluster can pull from, or load it
+# into Kind as in "Local cluster" below)
+docker build -t sandbar/controller:dev .
 
 # install CRDs, RBAC, the manager and the admission policies
-make deploy IMG=your-registry/sandbar:0.1.0
+make deploy IMG=sandbar/controller:dev
 ```
 
 `make deploy` applies `config/default` (CRDs, RBAC, manager) and then
@@ -47,13 +47,24 @@ Uninstall with `make undeploy`.
 ### Local cluster
 
 ```bash
-kind create cluster --name sandbar --config hack/kind-config.yaml   # v1.37.0 + Calico
-kind load docker-image your-registry/sandbar:0.1.0 --name sandbar
-make deploy IMG=your-registry/sandbar:0.1.0
+make kind-up                                  # pins k8s 1.37 + installs Calico
+docker build -t sandbar/controller:dev .
+kind load docker-image sandbar/controller:dev --name sandbar
+make deploy IMG=sandbar/controller:dev
 ```
 
-`hack/kind-config.yaml` disables Kind's default CNI so Calico provides
-NetworkPolicy enforcement.
+`make kind-up` creates a Kind cluster from `hack/kind-config.yaml` (the node
+image is pinned to v1.37.0 and Kind's default CNI is disabled, since kindnet does
+not enforce NetworkPolicy) and installs **Calico v3.33.1** before waiting for
+the node to become Ready. A plain `kind create` without Calico leaves the node
+NotReady and no NetworkPolicy enforced.
+
+Verify the install:
+
+```bash
+kubectl -n sandbar-system get deploy                 # 1/1
+kubectl get environments.platform.sandbar.dev        # after creating one
+```
 
 ## Use it
 
@@ -64,21 +75,29 @@ metadata:
   name: auth-refactor
 spec:
   template: sample-app-v1   # the only approved template for now
-  owner: alice              # must be the authenticated caller (admission-checked)
+  owner: kubernetes-admin   # MUST be `kubectl auth whoami`'s username
   ttl: 4h                   # 1m..24h
 ```
 
 ```bash
+# the CLI plugin: `kubectl sandbar ...` (built from cmd/kubectl-sandbar)
+go build -o bin/kubectl-sandbar ./cmd/kubectl-sandbar
+export PATH="$PWD/bin:$PATH"
+
 kubectl apply -f environment.yaml
 kubectl get environments.platform.sandbar.dev
-kubectl kubectl-sandbar status auth-refactor
-kubectl kubectl-sandbar explain auth-refactor        # live or, after deletion, the audit record
-kubectl kubectl-sandbar cleanup plan auth-refactor   # what would be deleted; deletes nothing
-kubectl kubectl-sandbar plan -f environment.yaml     # local plan + server-side dry-run admission
+kubectl sandbar status auth-refactor
+kubectl sandbar explain auth-refactor        # live or, after deletion, the audit record
+kubectl sandbar cleanup plan auth-refactor   # what would be deleted; deletes nothing
+kubectl sandbar plan -f environment.yaml     # local plan + server-side dry-run admission
 ```
 
-The CLI is `cmd/kubectl-sandbar`; as a kubectl plugin it is invoked as
-`kubectl sandbar <command>` (the binary is named `kubectl-sandbar`).
+`owner` must equal the username the API server reports for your kubeconfig
+(`kubectl auth whoami -o jsonpath='{.status.userInfo.username}'`) — an
+`owner: alice` YAML applied by `kubernetes-admin` is rejected by admission with
+`spec.owner must match the authenticated caller`. The shipped sample
+`config/samples/platform_v1alpha1_environment.yaml` uses `owner: hardik`; change
+it to your caller or apply as `hardik`.
 
 The `Environment` lifecycle: `Pending → Provisioning → Configuring → Verifying
 → Ready ⇄ Drifted → Expiring → Cleaning`; `Failed` from any step. `Rejected` is
