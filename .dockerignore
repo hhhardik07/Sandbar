@@ -3,9 +3,11 @@
 **
 
 # Re-include Go source files (but not *_test.go)
-# If you use Podman, re-include your source directories by name,
-# such as !cmd, !api, and !internal.
-# See https://github.com/containers/buildah/issues/6417
+# `**` excludes every directory, so negations inside it cannot re-add files:
+# the source directories themselves have to be re-included by name.
+!cmd
+!api
+!internal
 !**/*.go
 **/*_test.go
 
