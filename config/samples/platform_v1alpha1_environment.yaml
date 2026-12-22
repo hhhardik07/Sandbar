@@ -7,5 +7,7 @@ metadata:
   name: environment-sample
 spec:
   template: sample-app-v1
-  owner: hardik
+  # Must equal the caller's Kubernetes username (kubectl auth whoami); this
+  # sample assumes Kind's default admin. Change it for another cluster.
+  owner: kubernetes-admin
   ttl: 4h
