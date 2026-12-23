@@ -26,7 +26,7 @@ reproduce it, and what has not been measured yet.
 - `go test ./...` — green (planner, state, controller 26 specs, CLI, kube-lab).
 - `golangci-lint run` — 0 issues.
 - `test/admission-guards/verify.sh` — 6/6 on Kind.
-- `test/admission-guards/over-permission.sh` — 13/13 on Kind.
+- `test/admission-guards/over-permission.sh` — 14/14 on Kind.
 - `test/crash/run.sh` — 19/19 on Kind.
 - Clean install: `docker build` → `kind load` → `make deploy` → Deployment 1/1,
   Environment reaches `Ready`, delete cascades, audit record written, 0 errors.
