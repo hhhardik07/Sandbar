@@ -4,6 +4,10 @@
 # Grants read-only access to platform.sandbar.dev resources.
 # This role is intended for users who need visibility into these resources
 # without permissions to modify them. It is ideal for monitoring purposes and limited-access viewing.
+#
+# auditrecords are included so `kubectl sandbar explain <name>` works for
+# readers, not only cluster-admins: explain falls back to the retained
+# AuditRecord after an Environment is deleted.
 
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -27,3 +31,11 @@ rules:
   - environments/status
   verbs:
   - get
+- apiGroups:
+  - platform.sandbar.dev
+  resources:
+  - auditrecords
+  verbs:
+  - get
+  - list
+  - watch
