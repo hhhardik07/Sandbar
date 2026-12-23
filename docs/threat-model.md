@@ -66,7 +66,28 @@ Run `test/admission-guards/over-permission.sh` on a disposable cluster
 | controller updates admission policies | denied (RBAC) |
 
 The intended role has no namespace `patch`/`update`/`delete` and is verified
-after the grant is removed. 13/13 checks pass on Kind (2026-12-22).
+after the grant is removed. 14/14 checks pass on Kind (2026-12-22).
+
+## Who may read audit records (and retention)
+
+- **Read:** holders of the shipped `sandbar-environment-viewer-role` (or the
+  editor/admin roles) may `get/list/watch` `auditrecords`, so
+  `kubectl sandbar explain <name>` works for readers after an Environment is
+  deleted. The controller reads them too (to explain); it cannot update or
+  delete them.
+- **Write:** only the controller identity can create records (RBAC). The spec
+  is CEL-immutable, so even an admin cannot edit a record.
+- **Retention:** administrator-defined. No retention controller ships. An
+  admin may delete old records (the `environment-admin-role` includes
+  `auditrecords: delete`); `make undeploy` does not remove records.
+- **Break-glass:** a cluster-admin can delete any record or change the
+  policies — that is outside the guarantee, as with everything else here.
+
+## Control plane / experiences
+
+The controller is not cluster-admin and holds no Namespace
+`patch`/`update`/`delete`, no admission-policy verbs and no audit
+update/delete (see the permission matrix in `docs/architecture.md`).
 
 ## Required invariant
 
