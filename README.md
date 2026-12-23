@@ -114,8 +114,10 @@ lives in the retained `AuditRecord`, not as a phase.
   did not forge markers and the controller only deletes marked namespaces; it
   does not prove a namespace still matches a live `Environment`.
 - **Audit records are in etcd.** They survive `Environment` deletion, but a
-  cluster administrator can read or delete them. They are write-restricted, not
-  tamper-proof.
+  cluster administrator (or anyone with the shipped viewer/editor/admin role,
+  which can read `auditrecords`) can read them, and an admin can delete them.
+  The payload is CEL-immutable, so nobody edits a record. They are
+  write-restricted, not tamper-proof.
 - **No `EnvironmentPolicy` CRD.** The plan sketches one; TTL bounds (1m..24h)
   and the template allowlist are hardcoded in the CRD schema and the template
   catalog.
